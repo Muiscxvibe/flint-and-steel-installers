@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Install a Flint and Steel release on your PS4 using GoldHEN FTP."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import ftplib
+import hashlib
+import io
+import ipaddress
+import json
+from pathlib import Path
+import re
+import secrets
+import socket
+import sys
+from uuid import uuid4
+
+
+ROOT = Path(__file__).resolve().parent
+GOLDHEN = '/data/GoldHEN'
+PLUGIN_DIR = f'{GOLDHEN}/plugins'
+INI = f'{GOLDHEN}/plugins.ini'
+TITLE = 'CUSA00265'
+FTP_PORT = 2121
+SERVER = '90.255.226.121'
+SERVER_PORT = 25565
+SERVERS = '/data/lce-servers.conf'
+ACCOUNT = '/data/lce-account.conf'
+CA = '/data/lce-account-ca.pem'
+CA_SHA256 = 'be6c6f0c1456666ef85754fc026b0d755e5f69a610c1a13008a1b45e7b88fbc3'
+LEGACY_PRX = re.compile(r'(?:lce_superplugin|mc195_lce_session)(?:[_-][a-z0-9-]+)?\.prx$', re.I)
+
+
+def local_ip():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((SERVER, SERVER_PORT))
+        address = ipaddress.IPv4Address(route.getsockname()[0])
+    if not any(address in ipaddress.ip_network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
+        raise RuntimeError('No private IPv4 route found. Connect to the same home network as your PS4.')
+    return address
+
+
+def open_ftp(host, timeout):
+    ftp = ftplib.FTP(timeout=timeout)
+    try:
+        ftp.connect(str(host), FTP_PORT)
+        if not re.search(r'PS4|GoldHEN', ftp.getwelcome(), re.I):
+            raise RuntimeError('The FTP server did not identify itself as GoldHEN or PS4 FTP.')
+        ftp.login()
+        return ftp
+    except BaseException:
+        ftp.close()
+        raise
+
+
+def probe(host):
+    try:
+        with open_ftp(host, 0.7) as ftp:
+            ftp.cwd('/data')
+        return host
+    except (OSError, EOFError, RuntimeError, ftplib.Error):
+        return None
+
+
+def find_console():
+    address = local_ip()
+    network = ipaddress.ip_network(f'{address}/24', strict=False)
+    print('Looking for GoldHEN FTP on your local network…', flush=True)
+    with ThreadPoolExecutor(max_workers=40) as executor:
+        found = [host for host in executor.map(probe, (host for host in network.hosts() if host != address)) if host]
+    if len(found) != 1:
+        raise RuntimeError('Enable GoldHEN FTP on your PS4 and keep only that PS4’s FTP server on, then retry.'
+                           if found else 'PS4 not found. Enable GoldHEN FTP and put both devices on the same network. Try again with your VPN off.')
+    return found[0]
+
+
+def verified_file(path, expected_hash):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_hash:
+        raise RuntimeError(f'Checksum failed for {path.name}. Extract a fresh copy of the release ZIP.')
+    return data
+
+
+def get(ftp, path):
+    buf = io.BytesIO()
+    try:
+        ftp.retrbinary(f'RETR {path}', buf.write)
+    except ftplib.error_perm as exc:
+        # A 550 alone can mean permission denied. Check the directory before creating a file.
+        if not str(exc).startswith('550') or listed_size(ftp, path) is not None:
+            raise
+        return None
+    return buf.getvalue()
+
+
+def put(ftp, path, data):
+    ftp.storbinary(f'STOR {path}', io.BytesIO(data))
+
+
+def listed_size(ftp, path):
+    parent, name = path.rsplit('/', 1)
+    lines = []
+    ftp.retrlines(f'LIST {parent}', lines.append)
+    for line in lines:
+        fields = line.split(maxsplit=8)
+        if len(fields) == 9 and fields[8].rsplit('/', 1)[-1] == name:
+            return int(fields[4])
+    return None
+
+
+def replace(ftp, path, data, suffix, *, binary=False):
+    pending = f'{path}.flint-{suffix}.tmp'
+    try:
+        put(ftp, pending, data)
+        # PS4 FTP can transform PRX data on RETR. Check the stored size for plugins.
+        staged_ok = listed_size(ftp, pending) == len(data) if binary else get(ftp, pending) == data
+        if not staged_ok:
+            raise RuntimeError(f'Upload verification failed for {path}.')
+        ftp.rename(pending, path)
+        saved_ok = listed_size(ftp, path) == len(data) if binary else get(ftp, path) == data
+        if not saved_ok:
+            raise RuntimeError(f'Saved file verification failed for {path}.')
+    finally:
+        with suppress(ftplib.Error, OSError, EOFError):
+            ftp.delete(pending)
+
+
+def with_plugin(text, target):
+    lines = []
+    in_title = False
+    seen_title = False
+    for line in text.splitlines():
+        item = line.strip()
+        if item.startswith('[') and item.endswith(']'):
+            in_title = item.upper() == f'[{TITLE}]'
+            lines.append(line)
+            if in_title and not seen_title:
+                lines.append(f'{target}=true')
+                seen_title = True
+            continue
+        entry, sep, _ = item.partition('=')
+        entry = entry.strip()
+        if in_title and sep and entry.startswith('/') and LEGACY_PRX.fullmatch(entry.rsplit('/', 1)[-1]):
+            if entry != target:
+                lines.append(f'{entry}=false')
+            continue
+        lines.append(line)
+    if not seen_title:
+        if lines:
+            lines.append('')
+        lines.extend((f'[{TITLE}]', f'{target}=true'))
+    return '\n'.join(lines) + '\n'
+
+
+def install(ftp, digest, plugin, ca):
+    suffix = uuid4().hex[:12]
+    target = f'{PLUGIN_DIR}/mc195_lce_session_{digest[:16]}.prx'
+    for folder in (GOLDHEN, PLUGIN_DIR):
+        with suppress(ftplib.error_perm):
+            ftp.mkd(folder)
+        ftp.cwd(folder)
+
+    paths = [CA, SERVERS, ACCOUNT, INI]
+    old = {path: get(ftp, path) for path in paths}
+    ini = (old[INI] or b'').decode('utf-8-sig')
+    lines = (old[ACCOUNT] or b'').decode('utf-8-sig').splitlines()
+    identity = lines[3].strip() if len(lines) > 3 else ''
+    if not re.fullmatch(r'[0-9a-f]{64}', identity):
+        identity = secrets.token_hex(32)
+    new = {INI: with_plugin(ini, target).encode(), CA: ca,
+           SERVERS: f'LCE Server|{SERVER}|{SERVER_PORT}\n'.encode(),
+           ACCOUNT: f'{SERVER}\n{SERVER_PORT}\nhttps://{SERVER}:{SERVER_PORT}/v1/auth\n{identity}\n'.encode()}
+
+    changed = [path for path in paths if new[path] != old[path]]
+    print('Uploading the verified plugin…', flush=True)
+    replace(ftp, target, plugin, suffix, binary=True)
+    for path in changed:
+        if old[path] is not None:
+            replace(ftp, f'{path}.bak-{suffix}', old[path], suffix)
+
+    attempted = []
+    try:
+        for path in changed:
+            attempted.append(path)
+            replace(ftp, path, new[path], suffix)
+    except (OSError, EOFError, RuntimeError, ftplib.Error):
+        for path in reversed(attempted):
+            try:
+                if old[path] is not None:
+                    replace(ftp, path, old[path], suffix)
+                elif get(ftp, path) is not None:
+                    ftp.delete(path)
+            except (OSError, EOFError, RuntimeError, ftplib.Error):
+                print(f'Restore failed for {path}. Backup suffix: .bak-{suffix}', file=sys.stderr)
+        raise
+    return suffix if changed else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dry-run', action='store_true', help='verify the ZIP contents without contacting the PS4')
+    args = parser.parse_args()
+    item = json.loads((ROOT / 'builds.json').read_text(encoding='utf-8'))
+    plugin = verified_file(ROOT / item['file'], item['sha256'])
+    ca = verified_file(ROOT / 'lce-account-ca.pem', CA_SHA256)
+    print(f'Verified {item["build"]}.')
+    if args.dry_run:
+        return
+    if input('Close Minecraft on the PS4. Is it closed? [y/N] ').strip().lower() not in ('y', 'yes'):
+        raise RuntimeError('Close Minecraft and run the installer again.')
+    with open_ftp(find_console(), 35) as ftp:
+        backup = install(ftp, item['sha256'], plugin, ca)
+    if backup:
+        print(f'Configuration backup suffix: .bak-{backup}')
+    print('Done. Start Minecraft and choose Update Later if prompted.')
+    print('Find LCE Server under Play Game → Join.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, EOFError, ValueError, RuntimeError, ftplib.Error) as exc:
+        sys.exit(f'Install stopped: {exc}')
