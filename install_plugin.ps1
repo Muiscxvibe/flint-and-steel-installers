@@ -1,5 +1,5 @@
 [CmdletBinding(PositionalBinding = $false)]
-param([switch]$DryRun)
+param([switch]$DryRun, [string]$File)
 
 $ErrorActionPreference = 'Stop'
 $FtpPort = 2121
@@ -13,6 +13,13 @@ $Servers = '/data/lce-servers.conf'
 $Account = '/data/lce-account.conf'
 $Ca = '/data/lce-account-ca.pem'
 $Utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+$PluginRepo = 'Muiscxvibe/lce-ps4-superplugin'
+$ManifestUrl = "https://raw.githubusercontent.com/$PluginRepo/main/official-builds.json"
+$Releases = "https://github.com/$PluginRepo/releases/download"
+$UserAgent = 'flint-and-steel-installer'
+$MaxPrx = 64MB
+$Offline = 'Could not reach GitHub to get the current official plugin. Connect this computer to the internet and retry. Nothing was installed.'
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 
 function Find-Console {
     $route = [System.Net.Sockets.UdpClient]::new()
@@ -171,11 +178,86 @@ function Convert-Ini([string]$text, $target) {
     return ($lines -join "`n") + "`n"
 }
 
+function Get-Sha256([byte[]]$bytes) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+}
+
+# Returns the body, or $null when GitHub answers 404 (the file is not public yet).
+function Get-Web($url, [int64]$limit) {
+    $request = [System.Net.HttpWebRequest]::Create($url)
+    $request.UserAgent = $UserAgent
+    $request.AllowAutoRedirect = $true
+    $request.Timeout = 60000
+    $request.ReadWriteTimeout = 60000
+    try {
+        $response = $request.GetResponse()
+    } catch [System.Net.WebException] {
+        $failed = $_.Exception.Response
+        if ($null -eq $failed) { throw $Offline }
+        $status = [int]$failed.StatusCode
+        $failed.Dispose()
+        if ($status -eq 404) { return $null }
+        throw "GitHub answered HTTP $status for $url. Try again later."
+    }
+    try {
+        $stream = $response.GetResponseStream()
+        $memory = [System.IO.MemoryStream]::new()
+        try {
+            $buffer = [byte[]]::new(65536)
+            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $memory.Write($buffer, 0, $read)
+                if ($memory.Length -gt $limit) { throw "Download from $url is larger than expected." }
+            }
+            return ,$memory.ToArray()
+        } catch [System.IO.IOException] {
+            throw $Offline
+        } finally { $memory.Dispose(); $stream.Dispose() }
+    } finally { $response.Dispose() }
+}
+
+function Get-OfficialBuild {
+    $unreadable = 'The official build list on GitHub could not be read. Try again later.'
+    $bytes = Get-Web $ManifestUrl 1MB
+    if ($null -eq $bytes) { throw 'The official build list is missing from GitHub. Try again later.' }
+    try { $manifest = $Utf8.GetString($bytes) | ConvertFrom-Json } catch { throw $unreadable }
+    $build = $manifest.current
+    if ($build -isnot [string] -or $build -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' -or $null -eq $manifest.builds) { throw $unreadable }
+    $entry = $manifest.builds.PSObject.Properties | Where-Object { $_.Name -ceq $build } | Select-Object -First 1
+    $digest = if ($null -ne $entry) { $entry.Value.prx_sha256 }
+    if ($digest -isnot [string] -or $digest -cnotmatch '^[0-9a-f]{64}$') { throw $unreadable }
+    return [pscustomobject]@{ Build = $build; Sha256 = $digest }
+}
+
+function Get-PluginUrls($build) {
+    "$Releases/$build/mc195_lce_session_$build.prx"
+    if ($build -match '[0-9]{14}$') { "$Releases/session-plugin-v$($Matches[0])/mc195_lce_session.prx" }
+}
+
+function Get-OfficialPlugin($official) {
+    foreach ($url in (Get-PluginUrls $official.Build)) {
+        $bytes = Get-Web $url $MaxPrx
+        if ($null -eq $bytes) { continue }
+        if ((Get-Sha256 $bytes) -cne $official.Sha256) {
+            throw "The download of $($official.Build) failed its SHA-256 check. Nothing was installed. Try again."
+        }
+        return ,$bytes
+    }
+    throw "The current official build $($official.Build) is not available for public download yet. Nothing was installed. Try again later."
+}
+
+function Read-LocalPlugin($path, $official) {
+    $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path).ProviderPath)
+    if ((Get-Sha256 $bytes) -cne $official.Sha256) {
+        throw "$(Split-Path -Leaf $path) is not the current official build $($official.Build) (expected SHA-256 $($official.Sha256)). Nothing was installed."
+    }
+    return ,$bytes
+}
+
 function Read-Verified($path, $expected) {
     $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $path))
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try { $actual = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
-    finally { $sha256.Dispose() }
+    $actual = Get-Sha256 $bytes
     if ($actual -cne $expected) { throw "Checksum failed for $path. Extract a fresh copy of the release ZIP." }
     return ,$bytes
 }
@@ -233,16 +315,17 @@ function Install-Plugin($hash, [byte[]]$pluginBytes, [byte[]]$caBytes) {
 
 try {
     if ($args.Count) { throw 'This installer has no address options.' }
-    $manifest = Get-Content (Join-Path $PSScriptRoot 'builds.json') -Raw | ConvertFrom-Json
-    $plugin = Read-Verified $manifest.file $manifest.sha256
     $certificate = Read-Verified 'lce-account-ca.pem' $CaHash
-    Write-Host "Verified $($manifest.build)."
+    Write-Host 'Checking GitHub for the current official plugin build...'
+    $official = Get-OfficialBuild
+    $plugin = if ($File) { Read-LocalPlugin $File $official } else { Get-OfficialPlugin $official }
+    Write-Host "Verified official build $($official.Build) (SHA-256 $($official.Sha256))."
     if ($DryRun) { exit 0 }
     if ((Read-Host 'Close Minecraft on the PS4. Is it closed? [y/N]').Trim() -notin @('y', 'yes')) {
         throw 'Close Minecraft and run the installer again.'
     }
     $script:ConsoleAddress = Find-Console
-    Install-Plugin $manifest.sha256 $plugin $certificate
+    Install-Plugin $official.Sha256 $plugin $certificate
     Write-Host 'Done. Start Minecraft and choose Update Later if prompted.'
     Write-Host 'Find LCE Server under Play Game > Join.'
 } catch {

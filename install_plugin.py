@@ -6,14 +6,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ftplib
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
+import urllib.error
+import urllib.request
 from uuid import uuid4
 
 
@@ -30,6 +36,13 @@ ACCOUNT = '/data/lce-account.conf'
 CA = '/data/lce-account-ca.pem'
 CA_SHA256 = 'be6c6f0c1456666ef85754fc026b0d755e5f69a610c1a13008a1b45e7b88fbc3'
 LEGACY_PRX = re.compile(r'(?:lce_superplugin|mc195_lce_session)(?:[_-][a-z0-9-]+)?\.prx$', re.I)
+PLUGIN_REPO = 'Muiscxvibe/lce-ps4-superplugin'
+MANIFEST_URL = f'https://raw.githubusercontent.com/{PLUGIN_REPO}/main/official-builds.json'
+RELEASES = f'https://github.com/{PLUGIN_REPO}/releases/download'
+USER_AGENT = 'flint-and-steel-installer'
+MAX_PRX = 64 * 1024 * 1024
+BUILD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
 def local_ip():
@@ -80,6 +93,101 @@ def verified_file(path, expected_hash):
     if hashlib.sha256(data).hexdigest() != expected_hash:
         raise RuntimeError(f'Checksum failed for {path.name}. Extract a fresh copy of the release ZIP.')
     return data
+
+
+class NotFound(Exception):
+    """The URL answered 404: the file is not public (yet)."""
+
+
+def fetch(url, limit, timeout=60):
+    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise NotFound(url) from None
+        raise RuntimeError(f'GitHub answered HTTP {exc.code} for {url}. Try again later.') from None
+    except urllib.error.URLError as exc:
+        # python.org builds on macOS can lack a CA bundle; the system curl has one.
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError) or not shutil.which('curl'):
+            raise
+        data = fetch_with_curl(url, limit, timeout)
+    if len(data) > limit:
+        raise RuntimeError(f'Download from {url} is larger than expected.')
+    return data
+
+
+def fetch_with_curl(url, limit, timeout):
+    result = subprocess.run(['curl', '-fsSL', '--proto', '=https', '--max-time', str(timeout),
+                             '--max-filesize', str(limit), '-A', USER_AGENT, '-w', '\n%{http_code}', url],
+                            capture_output=True, check=False)
+    body, _, code = result.stdout.rpartition(b'\n')
+    if code.strip() == b'404':
+        raise NotFound(url)
+    if result.returncode:
+        raise OSError(f'download failed for {url}')
+    return body
+
+
+def official_build():
+    try:
+        manifest = json.loads(fetch(MANIFEST_URL, 1024 * 1024).decode('utf-8'))
+        build = manifest['current']
+        digest = manifest['builds'][build]['prx_sha256']
+    except NotFound:
+        raise RuntimeError('The official build list is missing from GitHub. Try again later.') from None
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        raise RuntimeError('The official build list on GitHub could not be read. Try again later.') from None
+    if not isinstance(build, str) or not BUILD_ID.fullmatch(build) \
+            or not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise RuntimeError('The official build list on GitHub could not be read. Try again later.')
+    return build, digest
+
+
+def plugin_urls(build):
+    yield f'{RELEASES}/{build}/mc195_lce_session_{build}.prx'
+    version = re.search(r'[0-9]{14}$', build)
+    if version:
+        yield f'{RELEASES}/session-plugin-v{version.group()}/mc195_lce_session.prx'
+
+
+def download_plugin(build, digest):
+    for url in plugin_urls(build):
+        try:
+            data = fetch(url, MAX_PRX)
+        except NotFound:
+            continue
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError(f'The download of {build} failed its SHA-256 check. Nothing was installed. Try again.')
+        return data
+    raise RuntimeError(f'The current official build {build} is not available for public download yet. '
+                       'Nothing was installed. Try again later.')
+
+
+def local_plugin(path, build, digest):
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError(f'{Path(path).name} is not the current official build {build} '
+                           f'(expected SHA-256 {digest}). Nothing was installed.')
+    return data
+
+
+def current_plugin(path=None):
+    """Return (build, sha256, prx bytes) for the current official build. Never falls back to an older build."""
+    print('Checking GitHub for the current official plugin build…', flush=True)
+    offline = ('Could not reach GitHub to get the current official plugin. '
+               'Connect this computer to the internet and retry. Nothing was installed.')
+    try:
+        build, digest = official_build()
+    except (OSError, EOFError, http.client.HTTPException):
+        raise RuntimeError(offline) from None
+    if path:
+        return build, digest, local_plugin(path, build, digest)
+    try:
+        return build, digest, download_plugin(build, digest)
+    except (OSError, EOFError, http.client.HTTPException):
+        raise RuntimeError(offline) from None
 
 
 def get(ftp, path):
@@ -199,18 +307,20 @@ def install(ftp, digest, plugin, ca):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--dry-run', action='store_true', help='verify the ZIP contents without contacting the PS4')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='download and verify the current official plugin without contacting the PS4')
+    parser.add_argument('--file', metavar='PRX',
+                        help='use a PRX you downloaded yourself; it must match the current official SHA-256')
     args = parser.parse_args()
-    item = json.loads((ROOT / 'builds.json').read_text(encoding='utf-8'))
-    plugin = verified_file(ROOT / item['file'], item['sha256'])
     ca = verified_file(ROOT / 'lce-account-ca.pem', CA_SHA256)
-    print(f'Verified {item["build"]}.')
+    build, digest, plugin = current_plugin(args.file)
+    print(f'Verified official build {build} (SHA-256 {digest}).')
     if args.dry_run:
         return
     if input('Close Minecraft on the PS4. Is it closed? [y/N] ').strip().lower() not in ('y', 'yes'):
         raise RuntimeError('Close Minecraft and run the installer again.')
     with open_ftp(find_console(), 35) as ftp:
-        backup = install(ftp, item['sha256'], plugin, ca)
+        backup = install(ftp, digest, plugin, ca)
     if backup:
         print(f'Configuration backup suffix: .bak-{backup}')
     print('Done. Start Minecraft and choose Update Later if prompted.')
