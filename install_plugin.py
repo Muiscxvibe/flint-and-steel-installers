@@ -29,12 +29,14 @@ PLUGIN_DIR = f'{GOLDHEN}/plugins'
 INI = f'{GOLDHEN}/plugins.ini'
 TITLE = 'CUSA00265'
 FTP_PORT = 2121
-SERVER = '90.255.226.121'
-SERVER_PORT = 25565
+SERVER = '185.36.205.4'
+SERVER_PORT = 7865
+SERVER_LIST = (('EU LCE', ''), ('EU LCE Battle', '|mg=1'),
+               ('EU LCE Tumble', '|mg=2'), ('EU LCE Glide', '|mg=3'))
 SERVERS = '/data/lce-servers.conf'
 ACCOUNT = '/data/lce-account.conf'
 CA = '/data/lce-account-ca.pem'
-CA_SHA256 = 'be6c6f0c1456666ef85754fc026b0d755e5f69a610c1a13008a1b45e7b88fbc3'
+CA_SHA256 = '1cad03f676b9f0fbc31aba791a691d1f1502ffb9308298f7f141aca36ff68970'
 LEGACY_PRX = re.compile(r'(?:lce_superplugin|mc195_lce_session)(?:[_-][a-z0-9-]+)?\.prx$', re.I)
 PLUGIN_REPO = 'Muiscxvibe/lce-ps4-superplugin'
 MANIFEST_URL = f'https://raw.githubusercontent.com/{PLUGIN_REPO}/main/official-builds.json'
@@ -277,7 +279,8 @@ def install(ftp, digest, plugin, ca):
     if not re.fullmatch(r'[0-9a-f]{64}', identity):
         identity = secrets.token_hex(32)
     new = {INI: with_plugin(ini, target).encode(), CA: ca,
-           SERVERS: f'LCE Server|{SERVER}|{SERVER_PORT}\n'.encode(),
+           SERVERS: ''.join(f'{name}|{SERVER}|{SERVER_PORT}{route}\n'
+                            for name, route in SERVER_LIST).encode(),
            ACCOUNT: f'{SERVER}\n{SERVER_PORT}\nhttps://{SERVER}:{SERVER_PORT}/v1/auth\n{identity}\n'.encode()}
 
     changed = [path for path in paths if new[path] != old[path]]
@@ -324,7 +327,7 @@ def main():
     if backup:
         print(f'Configuration backup suffix: .bak-{backup}')
     print('Done. Start Minecraft and choose Update Later if prompted.')
-    print('Find LCE Server under Play Game → Join.')
+    print('Find EU LCE and its minigames under Play Game → Join.')
 
 
 if __name__ == '__main__':

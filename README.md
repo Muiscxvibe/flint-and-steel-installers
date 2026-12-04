@@ -8,7 +8,7 @@ Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 
 
 1. Load GoldHEN on a jailbroken PS4. In GoldHEN settings, turn on **Enable Plugins** and **FTP Server**.
 2. **Close Minecraft completely**. On the home screen, highlight Minecraft and choose **OPTIONS → Close Application** if it is running.
-3. Put your computer and PS4 on the same home network and make sure the computer is online. Extract the complete release ZIP and keep all the extracted files together. You only need to download the ZIP once: every run fetches the newest official plugin.
+3. Put your computer and PS4 on the same home network and make sure the computer is online. Download and extract the current release ZIP and keep the extracted files together. If you already installed the plugin using an older ZIP, run the new installer once to switch your server list and account connection to EU LCE. Your console sign-in identity is preserved.
 4. Run the launcher for your computer and confirm Minecraft is closed.
 
 | Computer | Launcher |
@@ -17,7 +17,7 @@ Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 
 | macOS | Open **Install Plugin (macOS).command**, or open Terminal in the extracted folder and run `python3 install_plugin.py`. Requires Python 3. |
 | Linux | Open a terminal in the extracted folder and run `sh 'Install Plugin (Linux).sh'`. Requires Python 3. |
 
-5. Wait for **Done**, then open Minecraft. If the game offers an update, choose **Update Later** to stay on 1.95. Open **Play Game → Join → LCE Server** and sign in on the PS4.
+5. Wait for **Done**, then open Minecraft. If the game offers an update, choose **Update Later** to stay on 1.95. Open **Play Game → Join → EU LCE** and sign in on the PS4. Battle, Tumble and Glide have their own entries.
 
 ## If setup stops
 

@@ -282,7 +282,11 @@ class EndToEndTests(GitHubTestCase):
         self.assertEqual(ftp.files[target], PRX)
         self.assertEqual(ftp.files[ip.CA], CA)
         self.assertEqual(ftp.files[ip.INI].decode(), f'[CUSA00265]\n{target}=true\n')
-        self.assertEqual(ftp.files[ip.SERVERS], f'LCE Server|{ip.SERVER}|{ip.SERVER_PORT}\n'.encode())
+        self.assertEqual(ftp.files[ip.SERVERS],
+                         b'EU LCE|185.36.205.4|7865\n'
+                         b'EU LCE Battle|185.36.205.4|7865|mg=1\n'
+                         b'EU LCE Tumble|185.36.205.4|7865|mg=2\n'
+                         b'EU LCE Glide|185.36.205.4|7865|mg=3\n')
         account = ftp.files[ip.ACCOUNT].decode().splitlines()
         self.assertEqual(account[:3], [ip.SERVER, str(ip.SERVER_PORT), f'https://{ip.SERVER}:{ip.SERVER_PORT}/v1/auth'])
         self.assertRegex(account[3], r'^[0-9a-f]{64}$')

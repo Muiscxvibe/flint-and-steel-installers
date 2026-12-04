@@ -3,9 +3,9 @@ param([switch]$DryRun, [string]$File)
 
 $ErrorActionPreference = 'Stop'
 $FtpPort = 2121
-$Server = '90.255.226.121'
-$ServerPort = 25565
-$CaHash = 'be6c6f0c1456666ef85754fc026b0d755e5f69a610c1a13008a1b45e7b88fbc3'
+$Server = '185.36.205.4'
+$ServerPort = 7865
+$CaHash = '1cad03f676b9f0fbc31aba791a691d1f1502ffb9308298f7f141aca36ff68970'
 $GoldHen = '/data/GoldHEN'
 $PluginDir = "$GoldHen/plugins"
 $Ini = "$GoldHen/plugins.ini"
@@ -282,7 +282,7 @@ function Install-Plugin($hash, [byte[]]$pluginBytes, [byte[]]$caBytes) {
     }
     $updated = @{
         $Ca = $caBytes
-        $Servers = $Utf8.GetBytes("LCE Server|$Server|$ServerPort`n")
+        $Servers = $Utf8.GetBytes("EU LCE|$Server|$ServerPort`nEU LCE Battle|$Server|${ServerPort}|mg=1`nEU LCE Tumble|$Server|${ServerPort}|mg=2`nEU LCE Glide|$Server|${ServerPort}|mg=3`n")
         $Account = $Utf8.GetBytes("$Server`n$ServerPort`nhttps://${Server}:$ServerPort/v1/auth`n$identity`n")
         $Ini = $Utf8.GetBytes((Convert-Ini $iniText $target))
     }
@@ -327,7 +327,7 @@ try {
     $script:ConsoleAddress = Find-Console
     Install-Plugin $official.Sha256 $plugin $certificate
     Write-Host 'Done. Start Minecraft and choose Update Later if prompted.'
-    Write-Host 'Find LCE Server under Play Game > Join.'
+    Write-Host 'Find EU LCE and its minigames under Play Game > Join.'
 } catch {
     Write-Host "Install stopped. $($_.Exception.Message)"
     exit 1
