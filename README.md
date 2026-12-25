@@ -1,10 +1,10 @@
-# Flint and Steel · PS4 plugin installer
+# Flint and Steel · PS4 and PS5 plugin installer
 
-Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 1.95 (`CUSA00265`)**. The installer always downloads the **current official plugin build** from GitHub, checks its SHA-256, finds your PS4 on your local network and sets up the official LCE Server automatically.
+Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 1.95 (`CUSA00265`)** on a jailbroken PS4, or on a jailbroken PS5 that runs that PS4 version. The installer always downloads the **current official plugin build** for your console from GitHub, checks its SHA-256, finds the console on your local network and sets up the official LCE Server automatically. Version 1.3.0.
 
 [Download the complete ZIP](https://github.com/Muiscxvibe/flint-and-steel-installers/releases/latest/download/Flint-and-Steel-Online-Installer.zip) · [Release notes and SHA-256](https://github.com/Muiscxvibe/flint-and-steel-installers/releases/latest)
 
-## Install
+## Install on PS4
 
 1. Load GoldHEN on a jailbroken PS4. In GoldHEN settings, turn on **Enable Plugins** and **FTP Server**.
 2. **Close Minecraft completely**. On the home screen, highlight Minecraft and choose **OPTIONS → Close Application** if it is running.
@@ -19,10 +19,34 @@ Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 
 
 5. Wait for **Done**, then open Minecraft. If the game offers an update, choose **Update Later** to stay on 1.95. Open **Play Game → Join → EU LCE** and sign in on the PS4. Battle, Tumble and Glide have their own entries.
 
+## Install on PS5
+
+The PS5 needs its own official plugin build. Until one is published the installer says so and installs nothing; it never puts the PS4 build on a PS5.
+
+Turn these on first:
+
+- Your PS5 jailbreak, with its **ELF loader** (port 9021).
+- **ftpsrv** ([ps5-payload-dev/ftpsrv](https://github.com/ps5-payload-dev/ftpsrv), port 2121). Other FTP servers are not supported.
+- **Payload Manager** with **Autoload** turned on (recommended). The installer adds the plugin loader to its autoload list and keeps your other entries.
+
+Then:
+
+1. Have Minecraft **1.95** installed on the PS5 and **close it completely**.
+2. Run the launcher for your computer, as for the PS4. If it finds more than one console, pick the PS5 from the list.
+3. Wait for **Done**. Start Minecraft **from the PS5 home screen** and choose **Update Later**. Do not start it from a web tool or payload menu: that can make the PS5 download Sony's update.
+
+The loader has to be running before Minecraft starts. With Payload Manager it starts after each jailbreak. **Without Payload Manager, run the installer again after every PS5 restart**, with Minecraft closed.
+
+The loader has been tested on PS5 firmware 13.40 only. It is free software (GPLv3 or later); its source and licence are in [ps5-loader](ps5-loader/README.md). The installer puts it at `/data/pldmgr/payloads/local/ps4plugins/` and adds `local/ps4plugins` to `/data/pldmgr/autoload.txt`, with a `.bak-<suffix>` copy of anything it replaces. To remove it, delete that line.
+
 ## If setup stops
 
-- **PS4 not found.** Check GoldHEN is loaded, FTP is on, and both devices are on the same home network. Disconnect a VPN or move off guest Wi-Fi and retry.
-- **More than one PS4 found.** Turn FTP off on the other consoles, then retry.
+- **No console found.** PS4: check GoldHEN is loaded and FTP is on. PS5: check the jailbreak, its ELF loader and ftpsrv. Both devices must be on the same home network. Disconnect a VPN or move off guest Wi-Fi and retry.
+- **Found ftpsrv but no ELF loader**, or **an ELF loader but no FTP server.** Start the missing one on the PS5 and retry.
+- **More than one console found.** Type the number of the one to install on.
+- **No official PS5 plugin build is published yet.** Nothing was installed. Try again later.
+- **ftpsrv cannot check uploads.** Update ftpsrv on the PS5.
+- **Plugin does not load on PS5.** The loader writes `/data/ps5-plugin-port/loader.log`. Make sure it was running before you started Minecraft.
 - **Could not reach GitHub.** The installer needs internet access to fetch the current plugin. It never installs an older copy instead. Check your connection and retry.
 - **The current official build is not available for public download yet.** A new build was just announced and its download is still being prepared. Nothing was installed. Try again later.
 - **Checksum failed.** For the plugin download, just retry. For `lce-account-ca.pem`, extract a fresh copy of the release ZIP. To check everything without touching a console, run `python3 install_plugin.py --dry-run` on macOS or Linux, or run `"Install Plugin (Windows).bat" -DryRun` from Command Prompt.
@@ -34,6 +58,6 @@ Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 
 
 [Windows PowerShell source](install_plugin.ps1) · [macOS and Linux Python source](install_plugin.py) · [Current official build and SHA-256](https://github.com/Muiscxvibe/lce-ps4-superplugin/blob/main/official-builds.json)
 
-Both installers read `current` and its `prx_sha256` from the plugin repository's [`official-builds.json`](https://github.com/Muiscxvibe/lce-ps4-superplugin/blob/main/official-builds.json), download that build's PRX from the public GitHub release, and refuse to continue unless its SHA-256 matches. They also verify the bundled server certificate before looking for GoldHEN FTP on your local network. They place the plugin under `/data/GoldHEN/plugins/`, activate it for `CUSA00265`, and back up any configuration they replace. The game server and account service are fixed to the official LCE Server. An existing console sign-in identity is preserved. The bundled PEM is the public certificate the plugin uses to verify its server.
+Both installers read `current` and its `prx_sha256` from the plugin repository's [`official-builds.json`](https://github.com/Muiscxvibe/lce-ps4-superplugin/blob/main/official-builds.json), download that build's PRX from the public GitHub release, and refuse to continue unless its SHA-256 matches. They also verify the bundled server certificate (and, for a PS5, the bundled loader) before writing anything. A PS4 is recognised by its GoldHEN FTP greeting; a PS5 by the ftpsrv greeting together with an open ELF loader port, and if it has no Payload Manager the installer asks you to confirm. The PS5 build is the one named by `current_ps5` in the build list. They place the plugin under `/data/GoldHEN/plugins/`, activate it for `CUSA00265`, and back up any configuration they replace. The game server and account service are fixed to the official LCE Server. An existing console sign-in identity is preserved. The bundled PEM is the public certificate the plugin uses to verify its server.
 
-The release ZIP does not include a compiled plugin, so it never goes stale. This repository contains the installer and launcher source; `python3 -m unittest discover -s tests` runs the installer tests and `python3 scripts/build_release.py` builds the ZIP. GoldHEN’s plugin and FTP documentation is available in its official repositories. [GoldHEN](https://github.com/GoldHEN/GoldHEN) · [GoldHEN plugins](https://github.com/GoldHEN/GoldHEN_Plugins_Repository)
+The release ZIP does not include a compiled plugin, so it never goes stale; it does include the small PS5 loader with its source. This repository contains the installer and launcher source; `python3 -m unittest discover -s tests` runs the installer tests and `python3 scripts/build_release.py` builds the ZIP. GoldHEN’s plugin and FTP documentation is available in its official repositories. [GoldHEN](https://github.com/GoldHEN/GoldHEN) · [GoldHEN plugins](https://github.com/GoldHEN/GoldHEN_Plugins_Repository)

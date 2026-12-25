@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install a Flint and Steel release on your PS4 using GoldHEN FTP."""
+"""Install a Flint and Steel release on your PS4 (GoldHEN FTP) or jailbroken PS5 (ftpsrv and ELF loader)."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,17 +18,30 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent
+VERSION = '1.3.0'
 GOLDHEN = '/data/GoldHEN'
 PLUGIN_DIR = f'{GOLDHEN}/plugins'
 INI = f'{GOLDHEN}/plugins.ini'
 TITLE = 'CUSA00265'
 FTP_PORT = 2121
+ELF_PORT = 9021
+PS4_BANNER = r'PS4|GoldHEN'
+PS5_BANNER = r'ftpsrv'
+LOADER = ROOT / 'ps5-loader' / 'ps4plugins.elf'
+LOADER_SHA256 = 'ae1f0a6c10e18abe655034c0dd3c5467ae9b522a0c28ff5ca4d3555acc3fdd7a'
+LOADER_LOG = '/data/ps5-plugin-port/loader.log'
+PLDMGR = '/data/pldmgr'
+LOADER_DIR = f'{PLDMGR}/payloads/local/ps4plugins'
+AUTOLOAD = f'{PLDMGR}/autoload.txt'
+AUTOLOAD_ENTRY = 'local/ps4plugins'
+AUTOLOAD_MAX = 4095  # Payload Manager ignores a longer list
 SERVER = '185.36.205.4'
 SERVER_PORT = 7865
 SERVER_LIST = (('EU LCE', ''), ('EU LCE Battle', '|mg=1'),
@@ -37,7 +50,7 @@ SERVERS = '/data/lce-servers.conf'
 ACCOUNT = '/data/lce-account.conf'
 CA = '/data/lce-account-ca.pem'
 CA_SHA256 = '1cad03f676b9f0fbc31aba791a691d1f1502ffb9308298f7f141aca36ff68970'
-LEGACY_PRX = re.compile(r'(?:lce_superplugin|mc195_lce_session)(?:[_-][a-z0-9-]+)?\.prx$', re.I)
+LEGACY_PRX = re.compile(r'(?:lce_superplugin|mc195_lce_session|mc195_lce_ps5[a-z0-9]*)(?:[_-][a-z0-9-]+)?\.prx$', re.I)
 PLUGIN_REPO = 'Muiscxvibe/lce-ps4-superplugin'
 MANIFEST_URL = f'https://raw.githubusercontent.com/{PLUGIN_REPO}/main/official-builds.json'
 RELEASES = f'https://github.com/{PLUGIN_REPO}/releases/download'
@@ -52,16 +65,16 @@ def local_ip():
         route.connect((SERVER, SERVER_PORT))
         address = ipaddress.IPv4Address(route.getsockname()[0])
     if not any(address in ipaddress.ip_network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
-        raise RuntimeError('No private IPv4 route found. Connect to the same home network as your PS4.')
+        raise RuntimeError('No private IPv4 route found. Connect to the same home network as your console.')
     return address
 
 
-def open_ftp(host, timeout):
+def open_ftp(host, timeout, banner=PS4_BANNER):
     ftp = ftplib.FTP(timeout=timeout)
     try:
         ftp.connect(str(host), FTP_PORT)
-        if not re.search(r'PS4|GoldHEN', ftp.getwelcome(), re.I):
-            raise RuntimeError('The FTP server did not identify itself as GoldHEN or PS4 FTP.')
+        if not re.search(banner, ftp.getwelcome(), re.I):
+            raise RuntimeError('The FTP server did not identify itself as GoldHEN/PS4 FTP or PS5 ftpsrv.')
         ftp.login()
         return ftp
     except BaseException:
@@ -69,25 +82,65 @@ def open_ftp(host, timeout):
         raise
 
 
-def probe(host):
+def port_open(host, port):
     try:
-        with open_ftp(host, 0.7) as ftp:
+        with socket.create_connection((str(host), port), 0.7):
+            return True
+    except OSError:
+        return False
+
+
+def probe(host):
+    """Return ('PS4', host), ('PS5', host), ('ftpsrv', host) for ftpsrv without an ELF loader, or None."""
+    try:
+        with ftplib.FTP(timeout=0.7) as ftp:
+            ftp.connect(str(host), FTP_PORT)
+            welcome = ftp.getwelcome()
+            if re.search(PS4_BANNER, welcome, re.I):
+                kind = 'PS4'
+            elif re.search(PS5_BANNER, welcome, re.I):
+                kind = 'PS5' if port_open(host, ELF_PORT) else 'ftpsrv'
+            else:
+                return None
+            ftp.login()
             ftp.cwd('/data')
-        return host
-    except (OSError, EOFError, RuntimeError, ftplib.Error):
+        return kind, host
+    except (OSError, EOFError, ftplib.Error):
         return None
+
+
+def choose(consoles):
+    if len(consoles) == 1:
+        return consoles[0]
+    print('Found more than one console:')
+    for number, (kind, host) in enumerate(consoles, 1):
+        print(f'  {number}. {kind} at {host}')
+    answer = input(f'Install on which one? [1-{len(consoles)}] ').strip()
+    if answer not in [str(number) for number in range(1, len(consoles) + 1)]:
+        raise RuntimeError('No console chosen. Nothing was installed.')
+    return consoles[int(answer) - 1]
 
 
 def find_console():
     address = local_ip()
     network = ipaddress.ip_network(f'{address}/24', strict=False)
-    print('Looking for GoldHEN FTP on your local network…', flush=True)
+    hosts = [host for host in network.hosts() if host != address]
+    print('Looking for your PS4 or PS5 on your local network…', flush=True)
     with ThreadPoolExecutor(max_workers=40) as executor:
-        found = [host for host in executor.map(probe, (host for host in network.hosts() if host != address)) if host]
-    if len(found) != 1:
-        raise RuntimeError('Enable GoldHEN FTP on your PS4 and keep only that PS4’s FTP server on, then retry.'
-                           if found else 'PS4 not found. Enable GoldHEN FTP and put both devices on the same network. Try again with your VPN off.')
-    return found[0]
+        found = [result for result in executor.map(probe, hosts) if result]
+        consoles = [(kind, host) for kind, host in found if kind != 'ftpsrv']
+        if consoles:
+            return choose(consoles)
+        if found:
+            raise RuntimeError(f'Found ftpsrv at {found[0][1]} but no ELF loader on port {ELF_PORT}. '
+                               'On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed.')
+        loaders = [host for host, is_open in zip(hosts, executor.map(lambda host: port_open(host, ELF_PORT), hosts))
+                   if is_open]
+    if loaders:
+        raise RuntimeError(f'Found an ELF loader at {loaders[0]} but no FTP server. On the PS5, start ftpsrv '
+                           f'(port {FTP_PORT}), then retry. Nothing was installed.')
+    raise RuntimeError('No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader '
+                       'and start ftpsrv. Keep the console on the same network and try with your VPN off.')
 
 
 def verified_file(path, expected_hash):
@@ -132,15 +185,18 @@ def fetch_with_curl(url, limit, timeout):
     return body
 
 
-def official_build():
+def official_build(console='PS4'):
     try:
         manifest = json.loads(fetch(MANIFEST_URL, 1024 * 1024).decode('utf-8'))
-        build = manifest['current']
-        digest = manifest['builds'][build]['prx_sha256']
+        build = manifest['current'] if console == 'PS4' else manifest.get(f'current_{console.lower()}')
+        digest = None if build is None else manifest['builds'][build]['prx_sha256']
     except NotFound:
         raise RuntimeError('The official build list is missing from GitHub. Try again later.') from None
-    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
         raise RuntimeError('The official build list on GitHub could not be read. Try again later.') from None
+    if build is None:
+        raise RuntimeError(f'No official {console} plugin build is published yet. Nothing was installed. '
+                           'Try again later.')
     if not isinstance(build, str) or not BUILD_ID.fullmatch(build) \
             or not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise RuntimeError('The official build list on GitHub could not be read. Try again later.')
@@ -175,13 +231,13 @@ def local_plugin(path, build, digest):
     return data
 
 
-def current_plugin(path=None):
+def current_plugin(path=None, console='PS4'):
     """Return (build, sha256, prx bytes) for the current official build. Never falls back to an older build."""
-    print('Checking GitHub for the current official plugin build…', flush=True)
+    print(f'Checking GitHub for the current official {console} plugin build…', flush=True)
     offline = ('Could not reach GitHub to get the current official plugin. '
                'Connect this computer to the internet and retry. Nothing was installed.')
     try:
-        build, digest = official_build()
+        build, digest = official_build(console)
     except (OSError, EOFError, http.client.HTTPException):
         raise RuntimeError(offline) from None
     if path:
@@ -263,7 +319,8 @@ def with_plugin(text, target):
     return '\n'.join(lines) + '\n'
 
 
-def install(ftp, digest, plugin, ca):
+def install(ftp, digest, plugin, ca, exact=False):
+    """exact: the FTP server returns stored bytes unchanged, so compare the whole plugin, not only its size."""
     suffix = uuid4().hex[:12]
     target = f'{PLUGIN_DIR}/mc195_lce_session_{digest[:16]}.prx'
     for folder in (GOLDHEN, PLUGIN_DIR):
@@ -285,7 +342,7 @@ def install(ftp, digest, plugin, ca):
 
     changed = [path for path in paths if new[path] != old[path]]
     print('Uploading the verified plugin…', flush=True)
-    replace(ftp, target, plugin, suffix, binary=True)
+    replace(ftp, target, plugin, suffix, binary=not exact)
     for path in changed:
         if old[path] is not None:
             replace(ftp, f'{path}.bak-{suffix}', old[path], suffix)
@@ -308,25 +365,136 @@ def install(ftp, digest, plugin, ca):
     return suffix if changed else None
 
 
+def raw_mode(ftp):
+    """ftpsrv shows signed PS4 files as decrypted ELF files unless SELF mode is off. SELF toggles it."""
+    try:
+        if 'disabled' in ftp.sendcmd('SELF') or 'disabled' in ftp.sendcmd('SELF'):
+            return
+    except ftplib.error_perm:
+        pass
+    raise RuntimeError('This ftpsrv cannot check uploads (no SELF command). Update ftpsrv on the PS5 and retry. '
+                       'Nothing was installed.')
+
+
+def is_dir(ftp, path):
+    try:
+        ftp.cwd(path)
+        return True
+    except ftplib.error_perm:
+        return False
+
+
+def confirm(question, refusal):
+    if input(f'{question} [y/N] ').strip().lower() not in ('y', 'yes'):
+        raise RuntimeError(refusal)
+
+
+def install_autoload(ftp, loader, suffix):
+    """Put the loader into Payload Manager and append it to the autoload list. Other lines are kept."""
+    listed = get(ftp, AUTOLOAD) or b''
+    lines = [line.strip() for line in listed.split(b'\n')]
+    present = any(line == AUTOLOAD_ENTRY.encode() or line.endswith(b'ps4plugins.elf') for line in lines)
+    separator = b'\n' if listed and not listed.endswith(b'\n') else b''
+    updated = listed + separator + AUTOLOAD_ENTRY.encode() + b'\n'
+    if not present and len(updated) > AUTOLOAD_MAX:
+        raise RuntimeError('The Payload Manager autoload list is full. Remove an entry you do not need and retry.')
+    for folder in (f'{PLDMGR}/payloads', f'{PLDMGR}/payloads/local', LOADER_DIR):
+        with suppress(ftplib.error_perm):
+            ftp.mkd(folder)
+    path = f'{LOADER_DIR}/ps4plugins.elf'
+    old = get(ftp, path)
+    if old != loader:
+        if old is not None:
+            replace(ftp, f'{path}.bak-{suffix}', old, suffix)
+        replace(ftp, path, loader, suffix)
+    if not present:
+        if listed:
+            replace(ftp, f'{AUTOLOAD}.bak-{suffix}', listed, suffix)
+        replace(ftp, AUTOLOAD, updated, suffix)
+
+
+def loader_log(ftp):
+    try:
+        return get(ftp, LOADER_LOG) or b''
+    except ftplib.Error:
+        return None
+
+
+def start_loader(ftp, host, loader):
+    """Send the loader to the ELF loader. A second copy exits by itself; its log says which case happened."""
+    before = loader_log(ftp)
+    try:
+        with socket.create_connection((str(host), ELF_PORT), 10) as elf:
+            elf.sendall(loader)
+            elf.shutdown(socket.SHUT_WR)
+            elf.settimeout(2)
+            with suppress(socket.timeout):
+                while elf.recv(4096):
+                    pass
+    except OSError:
+        raise RuntimeError(f'The plugin is installed, but the loader could not be sent to the ELF loader on port '
+                           f'{ELF_PORT}. Run your jailbreak again, then run this installer again.') from None
+    for _ in range(10):
+        log = loader_log(ftp)
+        if before is None or log is None:
+            break
+        new = log[len(before):]
+        if b'another ps4plugins daemon' in new:
+            return 'The plugin loader was already running; no second copy was started.'
+        if b'ps4plugins daemon starting' in new:
+            return 'The plugin loader is running.'
+        time.sleep(0.5)
+    return 'The plugin loader was sent, but its start could not be confirmed.'
+
+
+def setup_ps5(ftp, host, loader):
+    if not is_dir(ftp, PLDMGR):
+        print(start_loader(ftp, host, loader))
+        print('No Payload Manager found, so the loader will NOT start by itself. '
+              'Run this installer again after every PS5 restart, before you start Minecraft.')
+        return
+    install_autoload(ftp, loader, uuid4().hex[:12])
+    print(start_loader(ftp, host, loader))
+    config = get(ftp, f'{PLDMGR}/pldmgr_config.txt') or b''
+    if b'AUTOLOAD_ENABLED=1' in config.split():
+        print('Payload Manager starts the loader after each jailbreak.')
+    else:
+        print('Turn on Autoload in Payload Manager, or the loader will not start after your next jailbreak.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true',
-                        help='download and verify the current official plugin without contacting the PS4')
+                        help='download and verify the current official plugin without contacting a console')
     parser.add_argument('--file', metavar='PRX',
                         help='use a PRX you downloaded yourself; it must match the current official SHA-256')
     args = parser.parse_args()
+    print(f'Flint and Steel installer {VERSION}')
     ca = verified_file(ROOT / 'lce-account-ca.pem', CA_SHA256)
-    build, digest, plugin = current_plugin(args.file)
-    print(f'Verified official build {build} (SHA-256 {digest}).')
     if args.dry_run:
+        build, digest, _ = current_plugin(args.file)
+        print(f'Verified official build {build} (SHA-256 {digest}).')
         return
-    if input('Close Minecraft on the PS4. Is it closed? [y/N] ').strip().lower() not in ('y', 'yes'):
-        raise RuntimeError('Close Minecraft and run the installer again.')
-    with open_ftp(find_console(), 35) as ftp:
-        backup = install(ftp, digest, plugin, ca)
-    if backup:
-        print(f'Configuration backup suffix: .bak-{backup}')
-    print('Done. Start Minecraft and choose Update Later if prompted.')
+    console, host = find_console()
+    print(f'Using the {console} at {host}.')
+    loader = verified_file(LOADER, LOADER_SHA256) if console == 'PS5' else None
+    build, digest, plugin = current_plugin(args.file, console)
+    print(f'Verified official build {build} (SHA-256 {digest}).')
+    confirm(f'Close Minecraft on the {console}. Is it closed?', 'Close Minecraft and run the installer again.')
+    with open_ftp(host, 35, PS5_BANNER if console == 'PS5' else PS4_BANNER) as ftp:
+        if console == 'PS5':
+            if not is_dir(ftp, PLDMGR):
+                confirm(f'No Payload Manager found. Is the console at {host} a PS5?', 'Nothing was installed.')
+            raw_mode(ftp)
+        backup = install(ftp, digest, plugin, ca, exact=console == 'PS5')
+        if backup:
+            print(f'Configuration backup suffix: .bak-{backup}')
+        if console == 'PS5':
+            setup_ps5(ftp, host, loader)
+    if console == 'PS5':
+        print('Done. Start Minecraft from the PS5 home screen and choose Update Later.')
+    else:
+        print('Done. Start Minecraft and choose Update Later if prompted.')
     print('Find EU LCE and its minigames under Play Game → Join.')
 
 

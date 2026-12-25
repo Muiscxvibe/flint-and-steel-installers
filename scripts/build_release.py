@@ -24,6 +24,13 @@ FILES = {
     'install_plugin.ps1': 0o644,
     'install_plugin.py': 0o755,
     'lce-account-ca.pem': 0o644,
+    'ps5-loader/LICENSE': 0o644,
+    'ps5-loader/Makefile': 0o644,
+    'ps5-loader/README.md': 0o644,
+    'ps5-loader/main.c': 0o644,
+    'ps5-loader/ps4plugins.elf': 0o644,
+    'ps5-loader/pt.c': 0o644,
+    'ps5-loader/pt.h': 0o644,
 }
 STAMP = (2026, 1, 1, 0, 0, 0)
 

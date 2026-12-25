@@ -2,7 +2,17 @@
 param([switch]$DryRun, [string]$File)
 
 $ErrorActionPreference = 'Stop'
+$Version = '1.3.0'
 $FtpPort = 2121
+$ElfPort = 9021
+$LoaderHash = 'ae1f0a6c10e18abe655034c0dd3c5467ae9b522a0c28ff5ca4d3555acc3fdd7a'
+$LoaderLog = '/data/ps5-plugin-port/loader.log'
+$Pldmgr = '/data/pldmgr'
+$LoaderDir = "$Pldmgr/payloads/local/ps4plugins"
+$Autoload = "$Pldmgr/autoload.txt"
+$AutoloadEntry = 'local/ps4plugins'
+$Latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$script:Ps5 = $null
 $Server = '185.36.205.4'
 $ServerPort = 7865
 $CaHash = '1cad03f676b9f0fbc31aba791a691d1f1502ffb9308298f7f141aca36ff68970'
@@ -21,6 +31,31 @@ $MaxPrx = 64MB
 $Offline = 'Could not reach GitHub to get the current official plugin. Connect this computer to the internet and retry. Nothing was installed.'
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 
+# Connects to one port on every other address of the local /24 and returns what answered.
+function Connect-Network($prefix, $own, $port) {
+    $pending = foreach ($number in 1..254) {
+        $candidate = "$prefix.$number"
+        if ($candidate -eq $own) { continue }
+        $client = [System.Net.Sockets.TcpClient]::new()
+        [pscustomobject]@{ Address = $candidate; Client = $client; Task = $client.ConnectAsync($candidate, $port) }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    while ([DateTime]::UtcNow -lt $deadline -and @($pending | Where-Object { -not $_.Task.IsCompleted }).Count) {
+        Start-Sleep -Milliseconds 50
+    }
+    foreach ($probe in $pending) {
+        if ($probe.Task.IsCompleted -and -not $probe.Task.IsFaulted -and $probe.Client.Connected) { $probe }
+        else { $probe.Client.Dispose() }
+    }
+}
+
+function Test-Port($address, $port) {
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try { return ($client.ConnectAsync($address, $port).Wait(700) -and $client.Connected) }
+    catch { return $false }
+    finally { $client.Dispose() }
+}
+
 function Find-Console {
     $route = [System.Net.Sockets.UdpClient]::new()
     try {
@@ -28,38 +63,107 @@ function Find-Console {
         $address = $route.Client.LocalEndPoint.Address.ToString()
     } finally { $route.Dispose() }
     if ($address -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') {
-        throw 'No private IPv4 route found. Connect to the same home network as your PS4.'
+        throw 'No private IPv4 route found. Connect to the same home network as your console.'
     }
-    Write-Host 'Looking for GoldHEN FTP on your local network...'
+    Write-Host 'Looking for your PS4 or PS5 on your local network...'
     $prefix = $address.Substring(0, $address.LastIndexOf('.'))
-    $pending = foreach ($number in 1..254) {
-        $candidate = "$prefix.$number"
-        if ($candidate -eq $address) { continue }
-        $client = [System.Net.Sockets.TcpClient]::new()
-        [pscustomobject]@{ Address = $candidate; Client = $client; Task = $client.ConnectAsync($candidate, $FtpPort) }
-    }
-    try {
-        $deadline = [DateTime]::UtcNow.AddSeconds(2)
-        while ([DateTime]::UtcNow -lt $deadline -and @($pending | Where-Object { -not $_.Task.IsCompleted }).Count) {
-            Start-Sleep -Milliseconds 50
-        }
-        $found = @(foreach ($probe in $pending) {
-            if (-not $probe.Task.IsCompleted -or $probe.Task.IsFaulted -or -not $probe.Client.Connected) { continue }
+    $found = @(foreach ($probe in @(Connect-Network $prefix $address $FtpPort)) {
+        $reader = $null
+        try {
             $stream = $probe.Client.GetStream()
             $stream.ReadTimeout = 700
             $reader = [System.IO.StreamReader]::new($stream)
-            try {
-                if ($reader.ReadLine() -match '^220 .*?(GoldHEN|PS4)') { $probe.Address }
-            } catch [System.IO.IOException] {
-                continue
-            } finally { $reader.Dispose() }
-        })
-    } finally {
-        foreach ($probe in $pending) { $probe.Client.Dispose() }
+            $banner = $reader.ReadLine()
+            $kind = if ($banner -match '^220[- ].*?(GoldHEN|PS4)') { 'PS4' }
+                    elseif ($banner -match '^220[- ].*?ftpsrv') { if (Test-Port $probe.Address $ElfPort) { 'PS5' } else { 'ftpsrv' } }
+            if ($kind) { [pscustomobject]@{ Kind = $kind; Address = $probe.Address } }
+        } catch [System.IO.IOException] {
+            continue
+        } finally {
+            if ($reader) { $reader.Dispose() }
+            $probe.Client.Dispose()
+        }
+    })
+    $consoles = @($found | Where-Object { $_.Kind -ne 'ftpsrv' })
+    if ($consoles.Count -eq 1) { return $consoles[0] }
+    if ($consoles.Count -gt 1) {
+        Write-Host 'Found more than one console:'
+        for ($number = 1; $number -le $consoles.Count; $number++) {
+            Write-Host "  $number. $($consoles[$number - 1].Kind) at $($consoles[$number - 1].Address)"
+        }
+        $answer = (Read-Host "Install on which one? [1-$($consoles.Count)]").Trim()
+        if ($answer -notin @(1..$consoles.Count | ForEach-Object { "$_" })) { throw 'No console chosen. Nothing was installed.' }
+        return $consoles[[int]$answer - 1]
     }
-    if ($found.Count -gt 1) { throw 'Keep only your PS4 FTP server enabled, then retry.' }
-    if ($found.Count -eq 0) { throw 'PS4 not found. Enable GoldHEN FTP and put both devices on the same network. Try again with your VPN off.' }
-    return $found[0]
+    if ($found.Count) {
+        throw "Found ftpsrv at $($found[0].Address) but no ELF loader on port $ElfPort. On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed."
+    }
+    $loaders = @(Connect-Network $prefix $address $ElfPort)
+    foreach ($probe in $loaders) { $probe.Client.Dispose() }
+    if ($loaders.Count) {
+        throw "Found an ELF loader at $($loaders[0].Address) but no FTP server. On the PS5, start ftpsrv (port $FtpPort), then retry. Nothing was installed."
+    }
+    throw 'No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader and start ftpsrv. Keep the console on the same network and try with your VPN off.'
+}
+
+# PS5 ftpsrv needs the SELF command on the same connection as the transfers, which FtpWebRequest cannot send.
+function Read-Reply {
+    do {
+        $line = $script:Ps5.Reader.ReadLine()
+        if ($null -eq $line) { throw 'The PS5 closed the FTP connection.' }
+    } until ($line -match '^\d{3} ')
+    return $line
+}
+
+function Send-Ftp($command) {
+    $bytes = $Latin1.GetBytes("$command`r`n")
+    $script:Ps5.Stream.Write($bytes, 0, $bytes.Length)
+    return Read-Reply
+}
+
+function Assert-Ftp($command, $expected) {
+    $reply = Send-Ftp $command
+    if ($reply -notmatch "^$expected") { throw "PS5 FTP refused $command ($reply)." }
+}
+
+function Open-Ps5Ftp {
+    $client = [System.Net.Sockets.TcpClient]::new($script:ConsoleAddress, $FtpPort)
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = 35000
+    $stream.WriteTimeout = 35000
+    $script:Ps5 = @{ Client = $client; Stream = $stream; Reader = [System.IO.StreamReader]::new($stream, $Latin1) }
+    if ((Read-Reply) -notmatch '^220 ') { throw 'The PS5 FTP server did not greet.' }
+    # ftpsrv logs in on USER alone and has no PASS command.
+    $reply = Send-Ftp 'USER anonymous'
+    if ($reply -match '^331') { $reply = Send-Ftp 'PASS anonymous' }
+    if ($reply -notmatch '^230') { throw "PS5 FTP refused the login ($reply)." }
+    Assert-Ftp 'TYPE I' '200'
+    # ftpsrv shows signed PS4 files as decrypted ELF files unless SELF mode is off. SELF toggles it.
+    $reply = Send-Ftp 'SELF'
+    if ($reply -notmatch 'disabled') { $reply = Send-Ftp 'SELF' }
+    if ($reply -notmatch '^200 .*disabled') {
+        throw 'This ftpsrv cannot check uploads (no SELF command). Update ftpsrv on the PS5 and retry. Nothing was installed.'
+    }
+}
+
+# Runs LIST, RETR or STOR. Returns the reply and, for a download, the bytes.
+function Invoke-Transfer($command, [byte[]]$upload) {
+    $reply = Send-Ftp 'PASV'
+    if ($reply -notmatch '^227 .*\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)') { throw "PS5 FTP refused PASV ($reply)." }
+    $data = [System.Net.Sockets.TcpClient]::new($script:ConsoleAddress, [int]$Matches[5] * 256 + [int]$Matches[6])
+    $memory = [System.IO.MemoryStream]::new()
+    try {
+        $reply = Send-Ftp $command
+        if ($reply -notmatch '^150') { return [pscustomobject]@{ Reply = $reply; Bytes = $null } }
+        $stream = $data.GetStream()
+        $stream.ReadTimeout = 35000
+        $stream.WriteTimeout = 35000
+        if ($null -ne $upload) { $stream.Write($upload, 0, $upload.Length) } else { $stream.CopyTo($memory) }
+        $data.Dispose()
+        $reply = Read-Reply
+        if ($reply -notmatch '^226') { throw "PS5 FTP transfer failed ($reply)." }
+        return [pscustomobject]@{ Reply = $reply; Bytes = $memory.ToArray() }
+    } finally { $data.Dispose(); $memory.Dispose() }
 }
 
 function New-FtpRequest($path, $method) {
@@ -75,26 +179,38 @@ function New-FtpRequest($path, $method) {
     return $request
 }
 
-function Get-ListingSize($path) {
-    $slash = $path.LastIndexOf('/')
-    $directory = $path.Substring(0, $slash + 1)
-    $name = $path.Substring($slash + 1)
+function Get-Listing($directory) {
+    if ($script:Ps5) {
+        $result = Invoke-Transfer "LIST $directory"
+        if ($null -eq $result.Bytes) { throw "PS5 FTP could not list $directory ($($result.Reply))." }
+        return $Latin1.GetString($result.Bytes)
+    }
     $response = (New-FtpRequest $directory 'LIST').GetResponse()
     try {
         $reader = [System.IO.StreamReader]::new($response.GetResponseStream())
-        try {
-            foreach ($line in ($reader.ReadToEnd() -split '\r?\n')) {
-                $fields = $line.Trim() -split '\s+', 9
-                if ($fields.Count -eq 9 -and ($fields[8] -split '/')[-1] -ceq $name) {
-                    return [int64]$fields[4]
-                }
-            }
-        } finally { $reader.Dispose() }
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
     } finally { $response.Dispose() }
+}
+
+function Get-ListingSize($path) {
+    $slash = $path.LastIndexOf('/')
+    $name = $path.Substring($slash + 1)
+    foreach ($line in ((Get-Listing $path.Substring(0, $slash + 1)) -split '\r?\n')) {
+        $fields = $line.Trim() -split '\s+', 9
+        if ($fields.Count -eq 9 -and ($fields[8] -split '/')[-1] -ceq $name) {
+            return [int64]$fields[4]
+        }
+    }
     return $null
 }
 
 function Get-Remote($path) {
+    if ($script:Ps5) {
+        $result = Invoke-Transfer "RETR $path"
+        if ($null -ne $result.Bytes) { return ,$result.Bytes }
+        if ($result.Reply -match '^550' -and $null -eq (Get-ListingSize $path)) { return $null }
+        throw "PS5 FTP could not read $path ($($result.Reply))."
+    }
     try {
         $response = (New-FtpRequest $path 'RETR').GetResponse()
     } catch [System.Net.WebException] {
@@ -118,30 +234,66 @@ function Test-SameBytes([byte[]]$left, [byte[]]$right) {
     return ([Convert]::ToBase64String($left) -ceq [Convert]::ToBase64String($right))
 }
 
+function Send-Remote($path, [byte[]]$bytes) {
+    if ($script:Ps5) {
+        $result = Invoke-Transfer "STOR $path" $bytes
+        if ($null -eq $result.Bytes) { throw "PS5 FTP could not write $path ($($result.Reply))." }
+        return
+    }
+    $request = New-FtpRequest $path 'STOR'
+    $request.ContentLength = $bytes.Length
+    $stream = $request.GetRequestStream()
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    $request.GetResponse().Dispose()
+}
+
+function Rename-Remote($from, $to) {
+    if ($script:Ps5) {
+        Assert-Ftp "RNFR $from" '350'
+        Assert-Ftp "RNTO $to" '250'
+        return
+    }
+    $rename = New-FtpRequest $from 'RENAME'
+    $rename.RenameTo = $to.Substring($to.LastIndexOf('/') + 1)
+    $rename.GetResponse().Dispose()
+}
+
+function Remove-Remote($path) {
+    if ($script:Ps5) { Assert-Ftp "DELE $path" '250'; return }
+    (New-FtpRequest $path 'DELE').GetResponse().Dispose()
+}
+
 function Set-Remote($path, [byte[]]$bytes, $suffix, [switch]$Plugin) {
     $pending = "${path}.flint-$suffix.tmp"
+    # PS4 FTP can transform PRX data on download, so only its size is checked. PS5 compares every byte.
+    $sizeOnly = $Plugin -and -not $script:Ps5
     try {
-        $request = New-FtpRequest $pending 'STOR'
-        $request.ContentLength = $bytes.Length
-        $stream = $request.GetRequestStream()
-        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
-        $request.GetResponse().Dispose()
-        $valid = if ($Plugin) { (Get-ListingSize $pending) -eq $bytes.Length }
+        Send-Remote $pending $bytes
+        $valid = if ($sizeOnly) { (Get-ListingSize $pending) -eq $bytes.Length }
                  else { Test-SameBytes (Get-Remote $pending) $bytes }
         if (-not $valid) { throw "Upload verification failed for $path." }
-        $rename = New-FtpRequest $pending 'RENAME'
-        $rename.RenameTo = $path.Substring($path.LastIndexOf('/') + 1)
-        $rename.GetResponse().Dispose()
-        $valid = if ($Plugin) { (Get-ListingSize $path) -eq $bytes.Length }
+        Rename-Remote $pending $path
+        $valid = if ($sizeOnly) { (Get-ListingSize $path) -eq $bytes.Length }
                  else { Test-SameBytes (Get-Remote $path) $bytes }
         if (-not $valid) { throw "Saved file verification failed for $path." }
     } finally {
-        try { (New-FtpRequest $pending 'DELE').GetResponse().Dispose() }
-        catch [System.Net.WebException] { if ($_.Exception.Response) { $_.Exception.Response.Dispose() } }
+        if ($script:Ps5) {
+            try { $null = Send-Ftp "DELE $pending" } catch { }
+        } else {
+            try { Remove-Remote $pending }
+            catch [System.Net.WebException] { if ($_.Exception.Response) { $_.Exception.Response.Dispose() } }
+        }
     }
 }
 
+function Test-Directory($path) { return (Send-Ftp "CWD $path") -match '^250' }
+
 function Ensure-Directory($path) {
+    if ($script:Ps5) {
+        $null = Send-Ftp "MKD $path"
+        if (-not (Test-Directory $path)) { throw "Could not create $path on the PS5." }
+        return
+    }
     try { (New-FtpRequest $path 'MKD').GetResponse().Dispose() }
     catch [System.Net.WebException] { if ($_.Exception.Response) { $_.Exception.Response.Dispose() } }
     (New-FtpRequest "$path/" 'LIST').GetResponse().Dispose()
@@ -163,7 +315,7 @@ function Convert-Ini([string]$text, $target) {
                 }
                 continue
             }
-            if ($inTitle -and $item -match '^(\/.*\/(?:lce_superplugin|mc195_lce_session)(?:[_-][a-z0-9-]+)?\.prx)\s*=') {
+            if ($inTitle -and $item -match '^(\/.*\/(?:lce_superplugin|mc195_lce_session|mc195_lce_ps5[a-z0-9]*)(?:[_-][a-z0-9-]+)?\.prx)\s*=') {
                 if ($Matches[1] -cne $target) { $lines.Add("$($Matches[1])=false") }
                 continue
             }
@@ -217,12 +369,13 @@ function Get-Web($url, [int64]$limit) {
     } finally { $response.Dispose() }
 }
 
-function Get-OfficialBuild {
+function Get-OfficialBuild($kind) {
     $unreadable = 'The official build list on GitHub could not be read. Try again later.'
     $bytes = Get-Web $ManifestUrl 1MB
     if ($null -eq $bytes) { throw 'The official build list is missing from GitHub. Try again later.' }
     try { $manifest = $Utf8.GetString($bytes) | ConvertFrom-Json } catch { throw $unreadable }
-    $build = $manifest.current
+    $build = if ($kind -eq 'PS5') { $manifest.current_ps5 } else { $manifest.current }
+    if ($kind -eq 'PS5' -and $null -eq $build) { throw 'No official PS5 plugin build is published yet. Nothing was installed. Try again later.' }
     if ($build -isnot [string] -or $build -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' -or $null -eq $manifest.builds) { throw $unreadable }
     $entry = $manifest.builds.PSObject.Properties | Where-Object { $_.Name -ceq $build } | Select-Object -First 1
     $digest = if ($null -ne $entry) { $entry.Value.prx_sha256 }
@@ -305,7 +458,7 @@ function Install-Plugin($hash, [byte[]]$pluginBytes, [byte[]]$caBytes) {
         foreach ($path in $attempted) {
             try {
                 if ($null -ne $old[$path]) { Set-Remote $path $old[$path] $suffix }
-                elseif ($null -ne (Get-Remote $path)) { (New-FtpRequest $path 'DELE').GetResponse().Dispose() }
+                elseif ($null -ne (Get-Remote $path)) { Remove-Remote $path }
             } catch { Write-Warning "Restore failed for $path. Backup suffix: .bak-$suffix" }
         }
         throw $failure
@@ -313,22 +466,123 @@ function Install-Plugin($hash, [byte[]]$pluginBytes, [byte[]]$caBytes) {
     if ($changed.Count) { Write-Host "Configuration backup suffix: .bak-$suffix" }
 }
 
-try {
-    if ($args.Count) { throw 'This installer has no address options.' }
-    $certificate = Read-Verified 'lce-account-ca.pem' $CaHash
-    Write-Host 'Checking GitHub for the current official plugin build...'
-    $official = Get-OfficialBuild
+# Puts the loader into Payload Manager and appends it to the autoload list. Other lines are kept.
+function Install-Autoload([byte[]]$loaderBytes, $suffix) {
+    $listed = Get-Remote $Autoload
+    $text = if ($null -ne $listed) { $Latin1.GetString($listed) } else { '' }
+    $present = @($text -split "`n" | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ceq $AutoloadEntry -or $_.EndsWith('ps4plugins.elf') }).Count
+    $separator = if ($text.Length -and -not $text.EndsWith("`n")) { "`n" } else { '' }
+    $updated = $Latin1.GetBytes("$text$separator$AutoloadEntry`n")
+    if (-not $present -and $updated.Length -gt 4095) {
+        throw 'The Payload Manager autoload list is full. Remove an entry you do not need and retry.'
+    }
+    Ensure-Directory "$Pldmgr/payloads"
+    Ensure-Directory "$Pldmgr/payloads/local"
+    Ensure-Directory $LoaderDir
+    $path = "$LoaderDir/ps4plugins.elf"
+    $old = Get-Remote $path
+    if (-not (Test-SameBytes $old $loaderBytes)) {
+        if ($null -ne $old) { Set-Remote "${path}.bak-$suffix" $old $suffix }
+        Set-Remote $path $loaderBytes $suffix
+    }
+    if (-not $present) {
+        if ($text.Length) { Set-Remote "${Autoload}.bak-$suffix" $listed $suffix }
+        Set-Remote $Autoload $updated $suffix
+    }
+}
+
+function Read-LoaderLog {
+    $bytes = Get-Remote $LoaderLog
+    if ($null -eq $bytes) { return '' }
+    return $Latin1.GetString($bytes)
+}
+
+# Sends the loader to the ELF loader. A second copy exits by itself; its log says which case happened.
+function Start-Loader([byte[]]$loaderBytes) {
+    $before = $null
+    try { $before = Read-LoaderLog } catch { }
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try {
+        if (-not $client.ConnectAsync($script:ConsoleAddress, $ElfPort).Wait(10000)) { throw 'timeout' }
+        $stream = $client.GetStream()
+        $stream.Write($loaderBytes, 0, $loaderBytes.Length)
+        $client.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
+        $stream.ReadTimeout = 2000
+        try { $buffer = [byte[]]::new(4096); while ($stream.Read($buffer, 0, $buffer.Length) -gt 0) { } }
+        catch [System.IO.IOException] { }
+    } catch {
+        throw "The plugin is installed, but the loader could not be sent to the ELF loader on port $ElfPort. Run your jailbreak again, then run this installer again."
+    } finally { $client.Dispose() }
+    if ($null -ne $before) {
+        foreach ($attempt in 1..10) {
+            $log = Read-LoaderLog
+            $new = if ($log.Length -gt $before.Length) { $log.Substring($before.Length) } else { '' }
+            if ($new.Contains('another ps4plugins daemon')) { return 'The plugin loader was already running; no second copy was started.' }
+            if ($new.Contains('ps4plugins daemon starting')) { return 'The plugin loader is running.' }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    return 'The plugin loader was sent, but its start could not be confirmed.'
+}
+
+function Set-Ps5Loader([byte[]]$loaderBytes) {
+    if (-not (Test-Directory $Pldmgr)) {
+        Write-Host (Start-Loader $loaderBytes)
+        Write-Host 'No Payload Manager found, so the loader will NOT start by itself. Run this installer again after every PS5 restart, before you start Minecraft.'
+        return
+    }
+    Install-Autoload $loaderBytes ([Guid]::NewGuid().ToString('N').Substring(0, 12))
+    Write-Host (Start-Loader $loaderBytes)
+    $config = Get-Remote "$Pldmgr/pldmgr_config.txt"
+    if ($null -ne $config -and ($Latin1.GetString($config) -split '\s+') -ccontains 'AUTOLOAD_ENABLED=1') {
+        Write-Host 'Payload Manager starts the loader after each jailbreak.'
+    } else {
+        Write-Host 'Turn on Autoload in Payload Manager, or the loader will not start after your next jailbreak.'
+    }
+}
+
+function Confirm-Yes($question, $refusal) {
+    if ((Read-Host "$question [y/N]").Trim() -notin @('y', 'yes')) { throw $refusal }
+}
+
+function Get-CurrentPlugin($kind) {
+    Write-Host "Checking GitHub for the current official $kind plugin build..."
+    $official = Get-OfficialBuild $kind
     $plugin = if ($File) { Read-LocalPlugin $File $official } else { Get-OfficialPlugin $official }
     Write-Host "Verified official build $($official.Build) (SHA-256 $($official.Sha256))."
-    if ($DryRun) { exit 0 }
-    if ((Read-Host 'Close Minecraft on the PS4. Is it closed? [y/N]').Trim() -notin @('y', 'yes')) {
-        throw 'Close Minecraft and run the installer again.'
+    return [pscustomobject]@{ Sha256 = $official.Sha256; Bytes = $plugin }
+}
+
+try {
+    if ($args.Count) { throw 'This installer has no address options.' }
+    Write-Host "Flint and Steel installer $Version"
+    $certificate = Read-Verified 'lce-account-ca.pem' $CaHash
+    if ($DryRun) { $null = Get-CurrentPlugin 'PS4'; exit 0 }
+    $found = Find-Console
+    $kind = $found.Kind
+    $script:ConsoleAddress = $found.Address
+    Write-Host "Using the $kind at $($found.Address)."
+    if ($kind -eq 'PS5') { $loaderBytes = Read-Verified 'ps5-loader/ps4plugins.elf' $LoaderHash }
+    $current = Get-CurrentPlugin $kind
+    Confirm-Yes "Close Minecraft on the $kind. Is it closed?" 'Close Minecraft and run the installer again.'
+    if ($kind -eq 'PS5') {
+        Open-Ps5Ftp
+        if (-not (Test-Directory $Pldmgr)) {
+            Confirm-Yes "No Payload Manager found. Is the console at $($found.Address) a PS5?" 'Nothing was installed.'
+        }
     }
-    $script:ConsoleAddress = Find-Console
-    Install-Plugin $official.Sha256 $plugin $certificate
-    Write-Host 'Done. Start Minecraft and choose Update Later if prompted.'
+    Install-Plugin $current.Sha256 $current.Bytes $certificate
+    if ($kind -eq 'PS5') {
+        Set-Ps5Loader $loaderBytes
+        Write-Host 'Done. Start Minecraft from the PS5 home screen and choose Update Later.'
+    } else {
+        Write-Host 'Done. Start Minecraft and choose Update Later if prompted.'
+    }
     Write-Host 'Find EU LCE and its minigames under Play Game > Join.'
 } catch {
     Write-Host "Install stopped. $($_.Exception.Message)"
     exit 1
+} finally {
+    if ($script:Ps5) { $script:Ps5.Client.Dispose() }
 }

@@ -1,4 +1,4 @@
-"""Tests for install_plugin.py with a mocked GitHub (local HTTP server) and an in-memory GoldHEN FTP."""
+"""Tests for install_plugin.py with a mocked GitHub, in-memory console FTP, and local fake FTP and ELF loader ports."""
 
 import builtins
 from contextlib import contextmanager, redirect_stdout
@@ -10,6 +10,8 @@ import io
 import json
 from pathlib import Path
 import re
+import socket
+import socketserver
 import ssl
 import sys
 import tempfile
@@ -269,7 +271,7 @@ class EndToEndTests(GitHubTestCase):
         out = io.StringIO()
         with mock.patch.object(sys, 'argv', ['install_plugin.py', *argv]), \
                 mock.patch.object(builtins, 'input', return_value=answer), \
-                mock.patch.object(ip, 'find_console', return_value='192.168.1.50') as find, \
+                mock.patch.object(ip, 'find_console', return_value=('PS4', '192.168.1.50')) as find, \
                 mock.patch.object(ip, 'open_ftp', return_value=ftp), redirect_stdout(out):
             ip.main()
         return out.getvalue(), find
@@ -315,9 +317,10 @@ class EndToEndTests(GitHubTestCase):
         self.publish(OLD_BUILD, OLD_PRX)
         with self.assertRaisesRegex(RuntimeError, 'not available for public download'):
             with redirect_stdout(io.StringIO()), mock.patch.object(sys, 'argv', ['install_plugin.py']), \
-                    mock.patch.object(ip, 'find_console') as find, mock.patch.object(builtins, 'input') as ask:
+                    mock.patch.object(ip, 'find_console', return_value=('PS4', '192.168.1.50')), \
+                    mock.patch.object(ip, 'open_ftp') as connect, mock.patch.object(builtins, 'input') as ask:
                 ip.main()
-        find.assert_not_called()
+        connect.assert_not_called()
         ask.assert_not_called()
 
     def test_dry_run_downloads_but_skips_ps4(self):
@@ -345,6 +348,216 @@ class EndToEndTests(GitHubTestCase):
         self.assertNotIn(ip.SERVERS, ftp.files)
 
 
+PS5_BUILD = 'r10-public-20261201120031'
+SELF = b'\x4f\x15\x3d\x1d'
+PS5_PRX = SELF + b'fake PS5 plugin ' * 100
+PS5_SHA = hashlib.sha256(PS5_PRX).hexdigest()
+LOADER = (ROOT / 'ps5-loader' / 'ps4plugins.elf').read_bytes()
+LOADER_PATH = f'{ip.LOADER_DIR}/ps4plugins.elf'
+
+
+class FakePS5FTP(FakeFTP):
+    '''ftpsrv: while SELF mode is on (the default), signed files are read and listed as smaller ELF files.'''
+
+    def __init__(self, files=None, payload_manager=True):
+        super().__init__(files)
+        self.self2elf = True
+        self.dirs |= {'/data/ps5-plugin-port'}
+        if payload_manager:
+            self.dirs.add(ip.PLDMGR)
+
+    def sendcmd(self, cmd):
+        assert cmd == 'SELF'
+        self.self2elf = not self.self2elf
+        return f'200 SELF transfer mode {"enabled" if self.self2elf else "disabled"}'
+
+    def shown(self, data):
+        return data[32:] if self.self2elf and data.startswith(SELF) else data
+
+    def retrbinary(self, cmd, callback):
+        super().retrbinary(cmd, lambda data: callback(self.shown(data)))
+
+    def retrlines(self, cmd, callback):
+        stored, self.files = self.files, {path: self.shown(data) for path, data in self.files.items()}
+        try:
+            super().retrlines(cmd, callback)
+        finally:
+            self.files = stored
+
+
+class FakeElfLoader(socketserver.ThreadingTCPServer):
+    '''Receives a payload and, like ps4plugins, writes to its log whether it started or one already ran.'''
+
+    def __init__(self, ftp, running=False):
+        super().__init__(('127.0.0.1', 0), ElfHandler)
+        self.ftp, self.running, self.received = ftp, running, []
+        threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+
+
+class ElfHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        data = b''.join(iter(lambda: self.request.recv(65536), b''))
+        server = self.server
+        server.received.append(data)
+        line = b'another ps4plugins daemon holds port 9023, exiting' if server.running \
+            else b'ps4plugins daemon starting (pid 9)'
+        server.ftp.files[ip.LOADER_LOG] = server.ftp.files.get(ip.LOADER_LOG, b'') + b'1 ' + line + b'\n'
+
+
+class PS5Tests(GitHubTestCase):
+    def setUp(self):
+        super().setUp()
+        data = json.loads(manifest())
+        data['current_ps5'] = PS5_BUILD
+        data['builds'][PS5_BUILD] = {'prx_sha256': PS5_SHA}
+        self.gh.manifest = json.dumps(data).encode()
+        self.publish()
+        self.publish(PS5_BUILD, PS5_PRX)
+
+    def run_ps5(self, ftp, running=False, answers=('y', 'y')):
+        loader = FakeElfLoader(ftp, running)
+        self.addCleanup(loader.server_close)
+        self.addCleanup(loader.shutdown)
+        out = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['install_plugin.py']), mock.patch.object(ip, 'ELF_PORT', loader.server_address[1]), \
+                mock.patch.object(builtins, 'input', side_effect=answers), \
+                mock.patch.object(ip, 'find_console', return_value=('PS5', '127.0.0.1')), \
+                mock.patch.object(ip, 'open_ftp', return_value=ftp), redirect_stdout(out):
+            ip.main()
+        return out.getvalue(), loader
+
+    def test_fresh_install_and_autoload_appends(self):
+        before = b'local/sspi-receiver\n!1000\nlocal/elf-arsenal'
+        ftp = FakePS5FTP({ip.AUTOLOAD: before, f'{ip.PLDMGR}/pldmgr_config.txt': b'AUTOLOAD_ENABLED=1\n'})
+        output, loader = self.run_ps5(ftp)
+        target = f'{ip.PLUGIN_DIR}/mc195_lce_session_{PS5_SHA[:16]}.prx'
+        self.assertEqual(ftp.files[target], PS5_PRX)
+        self.assertFalse(ftp.self2elf)
+        self.assertEqual(ftp.files[ip.CA], CA)
+        self.assertEqual(ftp.files[ip.INI].decode(), f'[CUSA00265]\n{target}=true\n')
+        self.assertEqual(ftp.files[LOADER_PATH], LOADER)
+        self.assertEqual(ftp.files[ip.AUTOLOAD], before + b'\nlocal/ps4plugins\n')
+        self.assertEqual([data for path, data in ftp.files.items() if path.startswith(f'{ip.AUTOLOAD}.bak-')], [before])
+        self.assertEqual(loader.received, [LOADER])
+        self.assertIn('loader is running', output)
+        self.assertIn('starts the loader after each jailbreak', output)
+        self.assertIn('from the PS5 home screen', output)
+        self.assertNotIn('Arsenal', output)
+
+    def test_second_run_adds_nothing_and_reports_running_loader(self):
+        ftp = FakePS5FTP({ip.AUTOLOAD: b'local/ps4plugins\r\n', LOADER_PATH: LOADER})
+        output, _ = self.run_ps5(ftp, running=True)
+        self.assertEqual(ftp.files[ip.AUTOLOAD], b'local/ps4plugins\r\n')
+        self.assertFalse([path for path in ftp.files if '.bak-' in path])
+        self.assertIn('already running', output)
+        self.assertIn('Turn on Autoload', output)
+
+    def test_other_loader_version_is_backed_up(self):
+        ftp = FakePS5FTP({LOADER_PATH: b'older loader'})
+        self.run_ps5(ftp)
+        self.assertEqual(ftp.files[LOADER_PATH], LOADER)
+        self.assertIn(b'older loader', [data for path, data in ftp.files.items() if '.elf.bak-' in path])
+        self.assertEqual(ftp.files[ip.AUTOLOAD], b'local/ps4plugins\n')
+
+    def test_without_payload_manager(self):
+        ftp = FakePS5FTP(payload_manager=False)
+        output, loader = self.run_ps5(ftp, answers=('y', 'y'))
+        self.assertEqual(loader.received, [LOADER])
+        self.assertFalse([path for path in ftp.files if path.startswith(ip.PLDMGR)])
+        self.assertIn('Run this installer again after every PS5 restart', output)
+
+    def test_unconfirmed_console_is_left_alone(self):
+        ftp = FakePS5FTP(payload_manager=False)
+        with self.assertRaisesRegex(RuntimeError, 'Nothing was installed'):
+            self.run_ps5(ftp, answers=('y', 'n'))
+        self.assertEqual(ftp.files, {})
+
+    def test_minecraft_open_stops_before_connecting(self):
+        ftp = FakePS5FTP()
+        with self.assertRaisesRegex(RuntimeError, 'Close Minecraft'):
+            self.run_ps5(ftp, answers=('n',))
+        self.assertEqual(ftp.files, {})
+
+    def test_no_ps5_build_never_uses_the_ps4_build(self):
+        self.gh.manifest = manifest()
+        ftp = FakePS5FTP()
+        with self.assertRaisesRegex(RuntimeError, 'No official PS5 plugin build is published yet'):
+            self.run_ps5(ftp)
+        self.assertEqual(ftp.files, {})
+        self.assertFalse(any('releases' in path for path, _ in self.gh.requests))
+
+    def test_ftpsrv_without_self_command_is_refused(self):
+        ftp = FakePS5FTP()
+        ftp.sendcmd = mock.Mock(side_effect=ftplib.error_perm('502 Command not recognized'))
+        with self.assertRaisesRegex(RuntimeError, 'Update ftpsrv'):
+            self.run_ps5(ftp)
+        self.assertEqual(ftp.files, {})
+
+
+class FakeBanner(socketserver.ThreadingTCPServer):
+    def __init__(self, greeting):
+        super().__init__(('127.0.0.1', 0), BannerHandler)
+        self.greeting = greeting
+        threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+
+
+class BannerHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.wfile.write(self.server.greeting)
+        for line in self.rfile:
+            self.wfile.write(b'230 ok\r\n' if line.startswith((b'USER', b'PASS')) else b'250 ok\r\n')
+            if line.startswith(b'QUIT'):
+                return
+
+
+FTPSRV = (b'220-Welcome to ftpsrv.elf running on pid 90\r\n220-Version: v0.23\r\n'
+          b'220 Service is ready\r\n')
+
+
+class DetectionTests(unittest.TestCase):
+    def probe(self, greeting, elf_loader):
+        server = FakeBanner(greeting)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(ip, 'FTP_PORT', server.server_address[1]), \
+                mock.patch.object(ip, 'port_open', return_value=elf_loader):
+            return ip.probe('127.0.0.1')
+
+    def test_banners(self):
+        self.assertEqual(self.probe(b'220 GoldHEN FTP server\r\n', True), ('PS4', '127.0.0.1'))
+        self.assertEqual(self.probe(FTPSRV, True), ('PS5', '127.0.0.1'))
+        self.assertEqual(self.probe(FTPSRV, False), ('ftpsrv', '127.0.0.1'))
+        self.assertIsNone(self.probe(b'220 some NAS\r\n', True))
+
+    def test_port_open(self):
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            port = server.getsockname()[1]
+            self.assertTrue(ip.port_open('127.0.0.1', port))
+        self.assertFalse(ip.port_open('127.0.0.1', port))
+
+    def find(self, consoles, loaders=(), answer='1'):
+        with mock.patch.object(ip, 'local_ip', return_value=ip.ipaddress.IPv4Address('10.0.0.2')), \
+                mock.patch.object(ip, 'probe', side_effect=lambda host: consoles.get(str(host))), \
+                mock.patch.object(ip, 'port_open', side_effect=lambda host, port: str(host) in loaders), \
+                mock.patch.object(builtins, 'input', return_value=answer), redirect_stdout(io.StringIO()):
+            return ip.find_console()
+
+    def test_asks_when_several_consoles(self):
+        both = {'10.0.0.5': ('PS4', '10.0.0.5'), '10.0.0.9': ('PS5', '10.0.0.9')}
+        self.assertEqual(self.find(both, answer='2'), ('PS5', '10.0.0.9'))
+        for answer in ('', '3', 'ps5'):
+            with self.assertRaisesRegex(RuntimeError, 'No console chosen'):
+                self.find(both, answer=answer)
+
+    def test_reasons_when_nothing_usable(self):
+        with self.assertRaisesRegex(RuntimeError, 'no ELF loader on port 9021'):
+            self.find({'10.0.0.9': ('ftpsrv', '10.0.0.9')})
+        with self.assertRaisesRegex(RuntimeError, 'no FTP server'):
+            self.find({}, loaders=('10.0.0.9',))
+        with self.assertRaisesRegex(RuntimeError, 'No console found'):
+            self.find({})
+
+
 class PackagingTests(unittest.TestCase):
     def test_no_bundled_plugin_or_build_pin(self):
         source = (ROOT / 'install_plugin.py').read_text() + (ROOT / 'install_plugin.ps1').read_text()
@@ -362,6 +575,9 @@ class PackagingTests(unittest.TestCase):
         self.assertIn(f"$UserAgent = '{ip.USER_AGENT}'", ps1)
         self.assertIn(f"$CaHash = '{ip.CA_SHA256}'", ps1)
         self.assertEqual(hashlib.sha256(CA).hexdigest(), ip.CA_SHA256)
+        self.assertIn(f"$Version = '{ip.VERSION}'", ps1)
+        self.assertIn(f"$LoaderHash = '{ip.LOADER_SHA256}'", ps1)
+        self.assertEqual(hashlib.sha256(LOADER).hexdigest(), ip.LOADER_SHA256)
 
 
 if __name__ == '__main__':
