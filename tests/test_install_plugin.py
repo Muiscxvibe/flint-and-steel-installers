@@ -1,7 +1,7 @@
 """Tests for install_plugin.py with a mocked GitHub, in-memory console FTP, and local fake FTP and ELF loader ports."""
 
 import builtins
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import ftplib
 import hashlib
 import http.server
@@ -92,6 +92,9 @@ class FakeFTP:
     def __exit__(self, *exc):
         return False
 
+    def close(self):
+        pass
+
     def mkd(self, path):
         if path in self.dirs:
             raise ftplib.error_perm('550 exists')
@@ -138,6 +141,14 @@ class GitHubTestCase(unittest.TestCase):
 
     def publish(self, build=BUILD, data=PRX):
         self.gh.assets[build, f'mc195_lce_session_{build}.prx'] = data
+
+    def publish_ps5(self):
+        data = json.loads(manifest())
+        data['current_ps5'] = PS5_BUILD
+        data['builds'][PS5_BUILD] = {'prx_sha256': PS5_SHA}
+        self.gh.manifest = json.dumps(data).encode()
+        self.publish()
+        self.publish(PS5_BUILD, PS5_PRX)
 
     def current(self, path=None):
         with redirect_stdout(io.StringIO()):
@@ -267,11 +278,12 @@ class IniTests(unittest.TestCase):
 
 
 class EndToEndTests(GitHubTestCase):
-    def run_main(self, ftp, *argv, answer='y'):
+    def run_main(self, ftp, *argv, answer='y', elf_loader=False):
         out = io.StringIO()
         with mock.patch.object(sys, 'argv', ['install_plugin.py', *argv]), \
                 mock.patch.object(builtins, 'input', return_value=answer), \
-                mock.patch.object(ip, 'find_console', return_value=('PS4', '192.168.1.50')) as find, \
+                mock.patch.object(ip, 'find_console', return_value=('PS4', '192.0.2.50')) as find, \
+                mock.patch.object(ip, 'port_open', return_value=elf_loader), \
                 mock.patch.object(ip, 'open_ftp', return_value=ftp), redirect_stdout(out):
             ip.main()
         return out.getvalue(), find
@@ -317,7 +329,7 @@ class EndToEndTests(GitHubTestCase):
         self.publish(OLD_BUILD, OLD_PRX)
         with self.assertRaisesRegex(RuntimeError, 'not available for public download'):
             with redirect_stdout(io.StringIO()), mock.patch.object(sys, 'argv', ['install_plugin.py']), \
-                    mock.patch.object(ip, 'find_console', return_value=('PS4', '192.168.1.50')), \
+                    mock.patch.object(ip, 'find_console', return_value=('PS4', '192.0.2.50')), \
                     mock.patch.object(ip, 'open_ftp') as connect, mock.patch.object(builtins, 'input') as ask:
                 ip.main()
         connect.assert_not_called()
@@ -346,6 +358,15 @@ class EndToEndTests(GitHubTestCase):
             self.run_main(ftp)
         self.assertEqual(ftp.files[ip.INI], ini)
         self.assertNotIn(ip.SERVERS, ftp.files)
+
+
+    def test_ps4_with_an_elf_loader_is_asked_about(self):
+        self.publish()
+        ftp = FakeFTP()
+        with self.assertRaisesRegex(RuntimeError, 'use ftpsrv'):
+            self.run_main(ftp, answer='n', elf_loader=True)
+        self.assertEqual(ftp.files, {})
+        self.assertIn('Done.', self.run_main(ftp, elf_loader=True)[0])
 
 
 PS5_BUILD = 'r10-public-20261201120031'
@@ -401,18 +422,14 @@ class ElfHandler(socketserver.BaseRequestHandler):
         server.received.append(data)
         line = b'another ps4plugins daemon holds port 9023, exiting' if server.running \
             else b'ps4plugins daemon starting (pid 9)'
+        server.ftp.dirs.add('/data/ps5-plugin-port')
         server.ftp.files[ip.LOADER_LOG] = server.ftp.files.get(ip.LOADER_LOG, b'') + b'1 ' + line + b'\n'
 
 
 class PS5Tests(GitHubTestCase):
     def setUp(self):
         super().setUp()
-        data = json.loads(manifest())
-        data['current_ps5'] = PS5_BUILD
-        data['builds'][PS5_BUILD] = {'prx_sha256': PS5_SHA}
-        self.gh.manifest = json.dumps(data).encode()
-        self.publish()
-        self.publish(PS5_BUILD, PS5_PRX)
+        self.publish_ps5()
 
     def run_ps5(self, ftp, running=False, answers=('y', 'y')):
         loader = FakeElfLoader(ftp, running)
@@ -494,6 +511,186 @@ class PS5Tests(GitHubTestCase):
         self.assertEqual(ftp.files, {})
 
 
+class FtpSrv(socketserver.ThreadingTCPServer):
+    '''ftpsrv over real sockets, with the replies of v0.23 (the default) or of its newer source.
+
+    cut = (command, path pattern): that transfer ends in the middle, together with its FTP connection.
+    refuse = (command, path pattern): that command answers 550 once.'''
+
+    allow_reuse_address = daemon_threads = True
+    V023 = {'DELE': '226 File deleted', 'MKD': '226 Directory created', 'RNTO': '226 Path renamed',
+            'SELF': '226 SELF transfer mode {}'}
+    NEWER = {'DELE': '250 File deleted', 'MKD': '257 "x" directory created', 'RNTO': '250 Path renamed',
+             'SELF': '200 SELF transfer mode {}'}
+
+    def __init__(self, files=None, replies=None, dirs=(ip.PLDMGR,)):
+        super().__init__(('127.0.0.1', 0), FtpSrvHandler)
+        self.files, self.dirs = dict(files or {}), {'/', '/data', *dirs}
+        self.replies, self.cut, self.refuse = replies or self.V023, None, None
+        self.commands = []
+        threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+
+
+class FtpSrvHandler(socketserver.StreamRequestHandler):
+    def say(self, text):
+        self.wfile.write(f'{text}\r\n'.encode())
+
+    def hit(self, name, command, path):
+        rule = getattr(self.server, name)
+        if rule and rule[0] == command and re.search(rule[1], path):
+            setattr(self.server, name, None)
+            return True
+        return False
+
+    def handle(self):
+        srv, self2elf, source, passive = self.server, True, None, None
+        self.wfile.write(FTPSRV)
+        for raw in self.rfile:
+            command, _, path = raw.decode('latin-1').rstrip('\r\n').partition(' ')
+            folder = path.rstrip('/') or '/'
+            srv.commands.append((command, path))
+            if self.hit('refuse', command, path):
+                self.say('550 No space left on device')
+            elif command == 'USER':
+                self.say('230 User logged in')
+            elif command == 'TYPE':
+                self.say(f'200 Type set to {path}')
+            elif command == 'QUIT':
+                return self.say('221 Goodbye')
+            elif command == 'SELF':
+                self2elf = not self2elf
+                self.say(srv.replies[command].format('enabled' if self2elf else 'disabled'))
+            elif command == 'CWD':
+                self.say('250 OK' if folder in srv.dirs else '550 No such file or directory')
+            elif command == 'MKD':
+                self.say('550 File exists' if folder in srv.dirs else srv.replies[command])
+                srv.dirs.add(folder)
+            elif command in ('DELE', 'RNFR') and path not in srv.files:
+                self.say('550 No such file or directory')
+            elif command == 'DELE':
+                del srv.files[path]
+                self.say(srv.replies[command])
+            elif command == 'RNFR':
+                source = path
+                self.say('350 Awaiting new name')
+            elif command == 'RNTO':
+                srv.files[path] = srv.files.pop(source)
+                self.say(srv.replies[command])
+            elif command == 'PASV':
+                if passive:
+                    passive.close()
+                passive = socket.create_server(('127.0.0.1', 0))
+                high, low = divmod(passive.getsockname()[1], 256)
+                self.say(f'227 Entering Passive Mode (127,0,0,1,{high},{low}).')
+            elif command in ('LIST', 'RETR', 'STOR'):
+                if (command == 'RETR' and path not in srv.files) or (command == 'LIST' and folder not in srv.dirs):
+                    self.say('550 No such file or directory')
+                    continue
+                self.say('150 Opening data transfer')
+                data, _ = passive.accept()
+                passive.close()
+                with data:
+                    if command == 'STOR':
+                        if self.hit('cut', command, path):
+                            srv.files[path] = data.recv(16)
+                            return None
+                        srv.files[path] = b''.join(iter(lambda: data.recv(65536), b''))
+                    elif command == 'RETR':
+                        stored = srv.files[path]
+                        data.sendall(stored[32:] if self2elf and stored.startswith(SELF) else stored)
+                    else:
+                        for name, stored in srv.files.items():
+                            if name.rsplit('/', 1)[0] == folder:
+                                data.sendall(f'-rwxrwxrwx 1 0 0 {len(stored)} Dec 25 12:00 {name.rsplit("/", 1)[1]}\r\n'.encode())
+                self.say('226 Transfer complete')
+            else:
+                self.say('502 Command not recognized')
+        return None
+
+
+class FtpSrvTests(GitHubTestCase):
+    '''The whole PS5 route over real sockets.'''
+    INI_TEXT = b'[default]\n/data/GoldHEN/plugins/a.prx=true\n[CUSA00265]\n/data/GoldHEN/plugins/b.prx=true\n'
+    LIST = b'local/sspi-receiver\n!1000\nlocal/other'
+
+    def setUp(self):
+        super().setUp()
+        self.publish_ps5()
+
+    def files(self):
+        return {ip.INI: self.INI_TEXT, ip.AUTOLOAD: self.LIST, LOADER_PATH: b'older loader'}
+
+    def run_ps5(self, srv, answers=('y', 'y')):
+        loader = FakeElfLoader(srv)
+        for server in (srv, loader):
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        out, self.err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, 'argv', ['install_plugin.py']), \
+                mock.patch.object(ip, 'ELF_PORT', loader.server_address[1]), \
+                mock.patch.object(ip, 'FTP_PORT', srv.server_address[1]), \
+                mock.patch.object(builtins, 'input', side_effect=answers), \
+                mock.patch.object(ip, 'find_console', return_value=('PS5', '127.0.0.1')), \
+                redirect_stdout(out), redirect_stderr(self.err):
+            ip.main()
+        self.assertEqual(loader.received, [LOADER])
+        return out.getvalue()
+
+    def assert_nothing_temporary(self, srv):
+        self.assertFalse([path for path in srv.files if path.endswith('.tmp')])
+
+    def test_installs_with_old_and_new_reply_codes(self):
+        for replies in (FtpSrv.V023, FtpSrv.NEWER):
+            with self.subTest(replies=replies):
+                srv = FtpSrv(self.files(), replies)
+                output = self.run_ps5(srv)
+                self.assertIn('loader is running', output)      # also when the log folder did not exist before
+                self.assertEqual(self.err.getvalue(), '')
+                self.assertEqual(srv.files[f'{ip.PLUGIN_DIR}/mc195_lce_session_{PS5_SHA[:16]}.prx'], PS5_PRX)
+                self.assertEqual(srv.files[ip.AUTOLOAD], self.LIST + b'\nlocal/ps4plugins\n')
+                for line in self.INI_TEXT.splitlines():
+                    self.assertIn(line, srv.files[ip.INI].splitlines())
+                self.assert_nothing_temporary(srv)
+
+    def test_a_failure_puts_every_settings_file_back(self):
+        for rule in ('cut', 'refuse'):
+            for path in ('mc195_lce_session', 'plugins.ini.bak-', ip.CA, ip.SERVERS, ip.ACCOUNT, ip.INI):
+                with self.subTest(rule=rule, path=path):
+                    srv = FtpSrv(self.files())
+                    setattr(srv, rule, ('STOR', rf'{path}\w*(\.prx)?\.flint-') if rule == 'cut' else ('RNTO', rf'{path}\w*(\.prx)?$'))
+                    with self.assertRaises(ip.FAILURES):
+                        self.run_ps5(srv)
+                    self.assertIsNone(getattr(srv, rule))
+                    left = {name: data for name, data in srv.files.items() if '.bak-' not in name and '/mc195_' not in name}
+                    self.assertEqual(left, self.files())
+                    self.assertNotIn('Restore failed', self.err.getvalue())
+                    self.assert_nothing_temporary(srv)
+
+    def test_a_failure_in_the_autoload_step_puts_the_list_and_loader_back(self):
+        for path in (ip.AUTOLOAD, LOADER_PATH):
+            with self.subTest(path=path):
+                srv = FtpSrv(self.files())
+                srv.refuse = ('RNTO', f'{path}$')
+                with self.assertRaises(ftplib.error_perm):
+                    self.run_ps5(srv)
+                self.assertIsNone(srv.refuse)
+                self.assertEqual(srv.files[ip.AUTOLOAD], self.LIST)
+                self.assertEqual(srv.files[LOADER_PATH], b'older loader')
+                self.assertIn('its loader is not', self.err.getvalue())
+                self.assert_nothing_temporary(srv)
+
+    def test_remove_accepts_only_success_codes(self):
+        for error, raised in ((ftplib.error_reply('226 File deleted'), None),
+                              (ftplib.error_reply('350 odd'), ftplib.error_reply),
+                              (ftplib.error_perm('550 no'), ftplib.error_perm)):
+            ftp = mock.Mock()
+            ftp.delete.side_effect = error
+            if raised:
+                self.assertRaises(raised, ip.remove, ftp, '/x')
+            else:
+                ip.remove(ftp, '/x')
+
+
 class FakeBanner(socketserver.ThreadingTCPServer):
     def __init__(self, greeting):
         super().__init__(('127.0.0.1', 0), BannerHandler)
@@ -564,6 +761,21 @@ class PackagingTests(unittest.TestCase):
         self.assertFalse(re.search(r'(?<!official-)builds\.json', source), 'installer still reads builds.json')
         self.assertNotIn('plugins/mc195_lce_session.prx', source)
         self.assertFalse((ROOT / 'builds.json').exists())
+
+    def test_powershell_accepts_the_replies_of_ftpsrv(self):
+        # No PowerShell here, so compare the codes it wants with the replies ftpsrv sends.
+        ps1 = (ROOT / 'install_plugin.ps1').read_text()
+        self.assertTrue(ps1.isascii(), 'Windows PowerShell 5.1 reads a file without BOM in the local code page')
+        wanted = {command: digit or '2' for command, digit in
+                  re.findall(r'''Assert-Ftp ["'](\w+)[^"']*["'](?: '(\d+)')?''', ps1)}
+        self.assertEqual(set(wanted), {'TYPE', 'RNFR', 'RNTO', 'DELE'})
+        for replies in (FtpSrv.V023, FtpSrv.NEWER):
+            for command, reply in {'TYPE': '200 Type set to I', 'RNFR': '350 Awaiting new name', **replies}.items():
+                if command in wanted:
+                    self.assertTrue(reply.startswith(wanted[command]), reply)
+            self_mode = re.search(r"notmatch '(\^[^']*disabled)'", ps1).group(1)
+            self.assertRegex(replies['SELF'].format('disabled'), self_mode)
+            self.assertNotRegex(replies['SELF'].format('enabled'), self_mode)
 
     def test_both_installers_use_the_same_sources(self):
         ps1 = (ROOT / 'install_plugin.ps1').read_text()

@@ -58,6 +58,7 @@ USER_AGENT = 'flint-and-steel-installer'
 MAX_PRX = 64 * 1024 * 1024
 BUILD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
+FAILURES = (OSError, EOFError, RuntimeError, ftplib.Error)
 
 
 def local_ip():
@@ -264,6 +265,15 @@ def put(ftp, path, data):
     ftp.storbinary(f'STOR {path}', io.BytesIO(data))
 
 
+def remove(ftp, path):
+    try:
+        ftp.delete(path)
+    except ftplib.error_reply as exc:
+        # ftplib only knows 250 and 200. ftpsrv up to v0.23 answers "226 File deleted".
+        if not str(exc).startswith('2'):
+            raise
+
+
 def listed_size(ftp, path):
     parent, name = path.rsplit('/', 1)
     lines = []
@@ -288,8 +298,52 @@ def replace(ftp, path, data, suffix, *, binary=False):
         if not saved_ok:
             raise RuntimeError(f'Saved file verification failed for {path}.')
     finally:
-        with suppress(ftplib.Error, OSError, EOFError):
-            ftp.delete(pending)
+        with suppress(*FAILURES):
+            remove(ftp, pending)
+
+
+def save_all(ftp, reopen, changes, suffix, plugin=None):
+    """Write every (path, old, new) in changes after a backup of the old bytes. On a failure, put the old files back.
+
+    plugin is an optional (path, bytes, compare only the size) to write first."""
+    backups = [(f'{path}.bak-{suffix}', old) for path, old, _ in changes if old is not None]
+    attempted = []
+    try:
+        if plugin:
+            replace(ftp, plugin[0], plugin[1], suffix, binary=plugin[2])
+        for path, old in backups:
+            replace(ftp, path, old, suffix)
+        for path, old, new in changes:
+            attempted.append((path, old))
+            replace(ftp, path, new, suffix)
+    except FAILURES:
+        # After a broken transfer this connection can be dead or one reply behind. Use a new one.
+        ftp.close()
+        try:
+            again = reopen()
+        except FAILURES:
+            again = None
+            for path, _ in attempted:
+                print(f'Restore failed for {path}. Backup suffix: .bak-{suffix}', file=sys.stderr)
+        if again:
+            with again:
+                put_back(again, attempted, suffix)
+                written = [plugin[0]] if plugin else []
+                for path in written + [path for path, _ in backups] + [path for path, _, _ in changes]:
+                    with suppress(*FAILURES):
+                        remove(again, f'{path}.flint-{suffix}.tmp')
+        raise
+
+
+def put_back(ftp, attempted, suffix):
+    for path, old in reversed(attempted):
+        try:
+            if old is not None:
+                replace(ftp, path, old, suffix)
+            elif get(ftp, path) is not None:
+                remove(ftp, path)
+        except FAILURES:
+            print(f'Restore failed for {path}. Backup suffix: .bak-{suffix}', file=sys.stderr)
 
 
 def with_plugin(text, target):
@@ -319,8 +373,10 @@ def with_plugin(text, target):
     return '\n'.join(lines) + '\n'
 
 
-def install(ftp, digest, plugin, ca, exact=False):
-    """exact: the FTP server returns stored bytes unchanged, so compare the whole plugin, not only its size."""
+def install(ftp, reopen, digest, plugin, ca, exact=False):
+    """reopen() returns a new connection for the way back after a failure.
+
+    exact: the FTP server returns stored bytes unchanged, so compare the whole plugin, not only its size."""
     suffix = uuid4().hex[:12]
     target = f'{PLUGIN_DIR}/mc195_lce_session_{digest[:16]}.prx'
     for folder in (GOLDHEN, PLUGIN_DIR):
@@ -342,26 +398,7 @@ def install(ftp, digest, plugin, ca, exact=False):
 
     changed = [path for path in paths if new[path] != old[path]]
     print('Uploading the verified plugin…', flush=True)
-    replace(ftp, target, plugin, suffix, binary=not exact)
-    for path in changed:
-        if old[path] is not None:
-            replace(ftp, f'{path}.bak-{suffix}', old[path], suffix)
-
-    attempted = []
-    try:
-        for path in changed:
-            attempted.append(path)
-            replace(ftp, path, new[path], suffix)
-    except (OSError, EOFError, RuntimeError, ftplib.Error):
-        for path in reversed(attempted):
-            try:
-                if old[path] is not None:
-                    replace(ftp, path, old[path], suffix)
-                elif get(ftp, path) is not None:
-                    ftp.delete(path)
-            except (OSError, EOFError, RuntimeError, ftplib.Error):
-                print(f'Restore failed for {path}. Backup suffix: .bak-{suffix}', file=sys.stderr)
-        raise
+    save_all(ftp, reopen, [(path, old[path], new[path]) for path in changed], suffix, (target, plugin, not exact))
     return suffix if changed else None
 
 
@@ -389,9 +426,10 @@ def confirm(question, refusal):
         raise RuntimeError(refusal)
 
 
-def install_autoload(ftp, loader, suffix):
+def install_autoload(ftp, reopen, loader, suffix):
     """Put the loader into Payload Manager and append it to the autoload list. Other lines are kept."""
-    listed = get(ftp, AUTOLOAD) or b''
+    old_list = get(ftp, AUTOLOAD)
+    listed = old_list or b''
     lines = [line.strip() for line in listed.split(b'\n')]
     present = any(line == AUTOLOAD_ENTRY.encode() or line.endswith(b'ps4plugins.elf') for line in lines)
     separator = b'\n' if listed and not listed.endswith(b'\n') else b''
@@ -403,20 +441,20 @@ def install_autoload(ftp, loader, suffix):
             ftp.mkd(folder)
     path = f'{LOADER_DIR}/ps4plugins.elf'
     old = get(ftp, path)
-    if old != loader:
-        if old is not None:
-            replace(ftp, f'{path}.bak-{suffix}', old, suffix)
-        replace(ftp, path, loader, suffix)
+    changes = [(path, old, loader)] if old != loader else []
     if not present:
-        if listed:
-            replace(ftp, f'{AUTOLOAD}.bak-{suffix}', listed, suffix)
-        replace(ftp, AUTOLOAD, updated, suffix)
+        changes.append((AUTOLOAD, old_list, updated))
+    save_all(ftp, reopen, changes, suffix)
 
 
 def loader_log(ftp):
+    """Return the log, empty if there is none yet, or None if it cannot be read."""
     try:
+        # The loader makes this folder on its first start.
+        if not is_dir(ftp, LOADER_LOG.rsplit('/', 1)[0]):
+            return b''
         return get(ftp, LOADER_LOG) or b''
-    except ftplib.Error:
+    except FAILURES:
         return None
 
 
@@ -428,7 +466,7 @@ def start_loader(ftp, host, loader):
             elf.sendall(loader)
             elf.shutdown(socket.SHUT_WR)
             elf.settimeout(2)
-            with suppress(socket.timeout):
+            with suppress(OSError):  # the loader is sent; a timeout or reset here is no failure
                 while elf.recv(4096):
                     pass
     except OSError:
@@ -447,13 +485,17 @@ def start_loader(ftp, host, loader):
     return 'The plugin loader was sent, but its start could not be confirmed.'
 
 
-def setup_ps5(ftp, host, loader):
+def setup_ps5(ftp, reopen, host, loader):
     if not is_dir(ftp, PLDMGR):
         print(start_loader(ftp, host, loader))
         print('No Payload Manager found, so the loader will NOT start by itself. '
               'Run this installer again after every PS5 restart, before you start Minecraft.')
         return
-    install_autoload(ftp, loader, uuid4().hex[:12])
+    try:
+        install_autoload(ftp, reopen, loader, uuid4().hex[:12])
+    except FAILURES:
+        print('The plugin is installed, but its loader is not. Run this installer again.', file=sys.stderr)
+        raise
     print(start_loader(ftp, host, loader))
     config = get(ftp, f'{PLDMGR}/pldmgr_config.txt') or b''
     if b'AUTOLOAD_ENABLED=1' in config.split():
@@ -480,17 +522,30 @@ def main():
     loader = verified_file(LOADER, LOADER_SHA256) if console == 'PS5' else None
     build, digest, plugin = current_plugin(args.file, console)
     print(f'Verified official build {build} (SHA-256 {digest}).')
+    if console == 'PS4' and port_open(host, ELF_PORT):
+        confirm(f'The console at {host} says it is a PS4, but it also has an ELF loader like a PS5. Is it a PS4?',
+                'Nothing was installed. On a PS5, use ftpsrv as the FTP server.')
     confirm(f'Close Minecraft on the {console}. Is it closed?', 'Close Minecraft and run the installer again.')
-    with open_ftp(host, 35, PS5_BANNER if console == 'PS5' else PS4_BANNER) as ftp:
+
+    def connect():
+        ftp = open_ftp(host, 35, PS5_BANNER if console == 'PS5' else PS4_BANNER)
+        try:
+            if console == 'PS5':
+                raw_mode(ftp)
+            return ftp
+        except BaseException:
+            ftp.close()
+            raise
+
+    with connect() as ftp:
         if console == 'PS5':
             if not is_dir(ftp, PLDMGR):
                 confirm(f'No Payload Manager found. Is the console at {host} a PS5?', 'Nothing was installed.')
-            raw_mode(ftp)
-        backup = install(ftp, digest, plugin, ca, exact=console == 'PS5')
+        backup = install(ftp, connect, digest, plugin, ca, exact=console == 'PS5')
         if backup:
             print(f'Configuration backup suffix: .bak-{backup}')
         if console == 'PS5':
-            setup_ps5(ftp, host, loader)
+            setup_ps5(ftp, connect, host, loader)
     if console == 'PS5':
         print('Done. Start Minecraft from the PS5 home screen and choose Update Later.')
     else:
