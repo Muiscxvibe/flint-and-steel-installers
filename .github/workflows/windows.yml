@@ -1,0 +1,43 @@
+name: Windows PowerShell 5.1
+
+on:
+  push:
+    branches: [feat/ps5-installer]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse install_plugin.ps1
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'This is not Windows PowerShell 5.1.' }
+          $tokens = $null
+          $problems = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install_plugin.ps1", [ref]$tokens, [ref]$problems)
+          $problems | Format-List | Out-String | Write-Host
+          if ($problems.Count) { exit 1 }
+      - name: Launcher with -DryRun
+        shell: cmd
+        run: |
+          call "Install Plugin (Windows).bat" -DryRun > dryrun.txt
+          set "result=%ERRORLEVEL%"
+          type dryrun.txt
+          if not "%result%"=="0" exit /b 1
+          findstr /b /c:"Verified official build " dryrun.txt
+      - name: PowerShell installer against fake consoles
+        run: python -m unittest -v tests.test_powershell
+      - name: Python tests
+        if: always()
+        run: python -m unittest -v tests.test_install_plugin

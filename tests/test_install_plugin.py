@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import posixpath
 import re
 import socket
 import socketserver
@@ -515,7 +516,8 @@ class FtpSrv(socketserver.ThreadingTCPServer):
     '''ftpsrv over real sockets, with the replies of v0.23 (the default) or of its newer source.
 
     cut = (command, path pattern): that transfer ends in the middle, together with its FTP connection.
-    refuse = (command, path pattern): that command answers 550 once.'''
+    refuse = (command, path pattern): that command answers 550 once.
+    ps4: greet like a PS4. It wants a password, and always reads signed files as smaller ELF files.'''
 
     allow_reuse_address = daemon_threads = True
     V023 = {'DELE': '226 File deleted', 'MKD': '226 Directory created', 'RNTO': '226 Path renamed',
@@ -523,10 +525,11 @@ class FtpSrv(socketserver.ThreadingTCPServer):
     NEWER = {'DELE': '250 File deleted', 'MKD': '257 "x" directory created', 'RNTO': '250 Path renamed',
              'SELF': '200 SELF transfer mode {}'}
 
-    def __init__(self, files=None, replies=None, dirs=(ip.PLDMGR,)):
+    def __init__(self, files=None, replies=None, dirs=(ip.PLDMGR,), ps4=False):
         super().__init__(('127.0.0.1', 0), FtpSrvHandler)
         self.files, self.dirs = dict(files or {}), {'/', '/data', *dirs}
-        self.replies, self.cut, self.refuse = replies or self.V023, None, None
+        self.replies = replies or (self.NEWER if ps4 else self.V023)
+        self.ps4, self.cut, self.refuse = ps4, None, None
         self.commands = []
         threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 
@@ -543,28 +546,34 @@ class FtpSrvHandler(socketserver.StreamRequestHandler):
         return False
 
     def handle(self):
-        srv, self2elf, source, passive = self.server, True, None, None
-        self.wfile.write(FTPSRV)
+        srv, self2elf, source, passive, cwd = self.server, True, None, None, '/'
+        self.wfile.write(b'220 GoldHEN FTP server\r\n' if srv.ps4 else FTPSRV)
         for raw in self.rfile:
             command, _, path = raw.decode('latin-1').rstrip('\r\n').partition(' ')
-            folder = path.rstrip('/') or '/'
+            if command in ('CWD', 'MKD', 'DELE', 'RNFR', 'RNTO', 'LIST', 'RETR', 'STOR'):
+                path = posixpath.normpath(posixpath.join(cwd, path))
             srv.commands.append((command, path))
             if self.hit('refuse', command, path):
                 self.say('550 No space left on device')
             elif command == 'USER':
+                self.say('331 Password please' if srv.ps4 else '230 User logged in')
+            elif command == 'PASS' and srv.ps4:
                 self.say('230 User logged in')
+            elif command == 'PWD':
+                self.say(f'257 "{cwd}"')
             elif command == 'TYPE':
                 self.say(f'200 Type set to {path}')
             elif command == 'QUIT':
                 return self.say('221 Goodbye')
-            elif command == 'SELF':
+            elif command == 'SELF' and not srv.ps4:
                 self2elf = not self2elf
                 self.say(srv.replies[command].format('enabled' if self2elf else 'disabled'))
             elif command == 'CWD':
-                self.say('250 OK' if folder in srv.dirs else '550 No such file or directory')
+                self.say('250 OK' if path in srv.dirs else '550 No such file or directory')
+                cwd = path if path in srv.dirs else cwd
             elif command == 'MKD':
-                self.say('550 File exists' if folder in srv.dirs else srv.replies[command])
-                srv.dirs.add(folder)
+                self.say('550 File exists' if path in srv.dirs else srv.replies[command])
+                srv.dirs.add(path)
             elif command in ('DELE', 'RNFR') and path not in srv.files:
                 self.say('550 No such file or directory')
             elif command == 'DELE':
@@ -583,7 +592,7 @@ class FtpSrvHandler(socketserver.StreamRequestHandler):
                 high, low = divmod(passive.getsockname()[1], 256)
                 self.say(f'227 Entering Passive Mode (127,0,0,1,{high},{low}).')
             elif command in ('LIST', 'RETR', 'STOR'):
-                if (command == 'RETR' and path not in srv.files) or (command == 'LIST' and folder not in srv.dirs):
+                if (command == 'RETR' and path not in srv.files) or (command == 'LIST' and path not in srv.dirs):
                     self.say('550 No such file or directory')
                     continue
                 self.say('150 Opening data transfer')
@@ -600,7 +609,7 @@ class FtpSrvHandler(socketserver.StreamRequestHandler):
                         data.sendall(stored[32:] if self2elf and stored.startswith(SELF) else stored)
                     else:
                         for name, stored in srv.files.items():
-                            if name.rsplit('/', 1)[0] == folder:
+                            if name.rsplit('/', 1)[0] == path:
                                 data.sendall(f'-rwxrwxrwx 1 0 0 {len(stored)} Dec 25 12:00 {name.rsplit("/", 1)[1]}\r\n'.encode())
                 self.say('226 Transfer complete')
             else:
@@ -757,7 +766,7 @@ class DetectionTests(unittest.TestCase):
 
 class PackagingTests(unittest.TestCase):
     def test_no_bundled_plugin_or_build_pin(self):
-        source = (ROOT / 'install_plugin.py').read_text() + (ROOT / 'install_plugin.ps1').read_text()
+        source = (ROOT / 'install_plugin.py').read_text(encoding='utf-8') + (ROOT / 'install_plugin.ps1').read_text()
         self.assertFalse(re.search(r'(?<!official-)builds\.json', source), 'installer still reads builds.json')
         self.assertNotIn('plugins/mc195_lce_session.prx', source)
         self.assertFalse((ROOT / 'builds.json').exists())

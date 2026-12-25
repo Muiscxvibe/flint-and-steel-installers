@@ -1,1 +1,3 @@
 *.bat text eol=crlf
+lce-account-ca.pem text eol=lf
+*.elf binary
