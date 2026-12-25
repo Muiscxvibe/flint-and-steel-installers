@@ -17,6 +17,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -703,14 +704,16 @@ class FtpSrvTests(GitHubTestCase):
 
 
 class FakeBanner(socketserver.ThreadingTCPServer):
-    def __init__(self, greeting):
+    def __init__(self, greeting, delay=0):
         super().__init__(('127.0.0.1', 0), BannerHandler)
         self.greeting = greeting
+        self.delay = delay
         threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 
 
 class BannerHandler(socketserver.StreamRequestHandler):
     def handle(self):
+        time.sleep(self.server.delay)
         self.wfile.write(self.server.greeting)
         for line in self.rfile:
             self.wfile.write(b'230 ok\r\n' if line.startswith((b'USER', b'PASS')) else b'250 ok\r\n')
@@ -743,10 +746,15 @@ class DetectionTests(unittest.TestCase):
             self.assertTrue(ip.port_open('127.0.0.1', port))
         self.assertFalse(ip.port_open('127.0.0.1', port))
 
-    def find(self, consoles, loaders=(), answer='1'):
+    def find(self, consoles, loaders=(), answer='1', later=None):
+        def identify(host, timeout):
+            if not later:
+                raise ConnectionRefusedError
+            return later, host
         with mock.patch.object(ip, 'local_ip', return_value=ip.ipaddress.IPv4Address('10.0.0.2')), \
-                mock.patch.object(ip, 'probe', side_effect=lambda host: consoles.get(str(host))), \
-                mock.patch.object(ip, 'port_open', side_effect=lambda host, port: str(host) in loaders), \
+                mock.patch.object(ip, 'probe', side_effect=lambda host, timeout: consoles.get(str(host))), \
+                mock.patch.object(ip, 'port_open', side_effect=lambda host, port, timeout: str(host) in loaders), \
+                mock.patch.object(ip, 'identify', side_effect=identify), mock.patch.object(ip, 'RETRY_PAUSES', (0, 0)), \
                 mock.patch.object(builtins, 'input', return_value=answer), redirect_stdout(io.StringIO()):
             return ip.find_console()
 
@@ -760,10 +768,29 @@ class DetectionTests(unittest.TestCase):
     def test_reasons_when_nothing_usable(self):
         with self.assertRaisesRegex(RuntimeError, 'no ELF loader on port 9021'):
             self.find({'10.0.0.9': ('ftpsrv', '10.0.0.9')})
-        with self.assertRaisesRegex(RuntimeError, 'no FTP server'):
+        with self.assertRaisesRegex(RuntimeError, 'does not answer on FTP port'):
             self.find({}, loaders=('10.0.0.9',))
+        with self.assertRaisesRegex(RuntimeError, 'is not GoldHEN or ftpsrv'):
+            self.find({}, loaders=('10.0.0.9',), later='other')
         with self.assertRaisesRegex(RuntimeError, 'No console found'):
-            self.find({})
+            self.find({}, answer='')
+
+    def test_a_console_the_search_missed(self):
+        self.assertEqual(str(self.find({}, loaders=('10.0.0.9',), later='PS5')[1]), '10.0.0.9')
+        kind, host = self.find({}, answer=' 172.20.10.6 ', later='PS5')
+        self.assertEqual((kind, str(host)), ('PS5', '172.20.10.6'))
+        for answer in ('1', 'ps5', '8.8.8.8', '10.0.0.999'):
+            with self.assertRaisesRegex(RuntimeError, 'not an address on a home network'):
+                self.find({}, answer=answer, later='PS5')
+
+    def test_a_slow_greeting_is_waited_for(self):
+        server = FakeBanner(FTPSRV, delay=1.2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(ip, 'FTP_PORT', server.server_address[1]), \
+                mock.patch.object(ip, 'port_open', return_value=True), redirect_stdout(io.StringIO()):
+            self.assertIsNone(ip.probe('127.0.0.1', 0.5))
+            self.assertEqual(ip.wait_for_ftp('127.0.0.1'), ('PS5', '127.0.0.1'))
 
 
 class PackagingTests(unittest.TestCase):

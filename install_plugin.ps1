@@ -2,7 +2,7 @@
 param([switch]$DryRun, [string]$File)
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.3.0'
+$Version = '1.3.1'
 $FtpPort = 2121
 $ElfPort = 9021
 $LoaderHash = 'ae1f0a6c10e18abe655034c0dd3c5467ae9b522a0c28ff5ca4d3555acc3fdd7a'
@@ -32,14 +32,14 @@ $Offline = 'Could not reach GitHub to get the current official plugin. Connect t
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 
 # Connects to one port on every other address of the local /24 and returns what answered.
-function Connect-Network($prefix, $own, $port) {
+function Connect-Network($prefix, $own, $port, $seconds) {
     $pending = foreach ($number in 1..254) {
         $candidate = "$prefix.$number"
         if ($candidate -eq $own) { continue }
         $client = [System.Net.Sockets.TcpClient]::new()
         [pscustomobject]@{ Address = $candidate; Client = $client; Task = $client.ConnectAsync($candidate, $port) }
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
     while ([DateTime]::UtcNow -lt $deadline -and @($pending | Where-Object { -not $_.Task.IsCompleted }).Count) {
         Start-Sleep -Milliseconds 50
     }
@@ -51,9 +51,64 @@ function Connect-Network($prefix, $own, $port) {
 
 function Test-Port($address, $port) {
     $client = [System.Net.Sockets.TcpClient]::new()
-    try { return ($client.ConnectAsync($address, $port).Wait(700) -and $client.Connected) }
+    try { return ($client.ConnectAsync($address, $port).Wait(3000) -and $client.Connected) }
     catch { return $false }
     finally { $client.Dispose() }
+}
+
+# PS4, PS5, 'ftpsrv' for one without an ELF loader, 'other' for an unknown FTP server. Fails if there is no greeting in time.
+function Read-Kind($client, $address, $milliseconds) {
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = $milliseconds
+    $reader = [System.IO.StreamReader]::new($stream)
+    try {
+        $banner = ''
+        do {
+            $line = $reader.ReadLine()
+            $banner += "$line`n"
+        } while ($line -match '^220-')
+    } finally { $reader.Dispose() }
+    if ($null -eq $line) { throw 'No greeting.' }
+    if ($banner -match '(?s)^220[- ].*?(GoldHEN|PS4)') { return 'PS4' }
+    if ($banner -match '(?s)^220[- ].*?ftpsrv') { if (Test-Port $address $ElfPort) { return 'PS5' } else { return 'ftpsrv' } }
+    return 'other'
+}
+
+function Get-NoLoaderText($address) {
+    return "Found ftpsrv at $address but no ELF loader on port $ElfPort. On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed."
+}
+
+# A slow network (a phone hotspot) can miss the search. Asks this one address again, patiently.
+function Wait-Ftp($address) {
+    Write-Host "Waiting for the FTP server at $address..."
+    foreach ($pause in 0, 2, 4) {
+        Start-Sleep -Seconds $pause
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try {
+            if (-not $client.ConnectAsync($address, $FtpPort).Wait(10000)) { continue }
+            $kind = Read-Kind $client $address 10000
+        } catch {
+            continue
+        } finally { $client.Dispose() }
+        if ($kind -eq 'other') {
+            throw "The FTP server at $address is not GoldHEN or ftpsrv. On the PS5, stop the other FTP server, start ftpsrv and retry. Nothing was installed."
+        }
+        if ($kind -eq 'ftpsrv') { throw (Get-NoLoaderText $address) }
+        return [pscustomobject]@{ Kind = $kind; Address = $address }
+    }
+    throw "The console at $address does not answer on FTP port $FtpPort. PS5: start ftpsrv again, even if it shows as started. PS4: turn on GoldHEN FTP. Then retry. Nothing was installed."
+}
+
+function Read-Address {
+    $text = "$(Read-Host 'No console found. Type the IP address of your console, or press Enter to stop')".Trim()
+    if (-not $text) {
+        throw 'No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader and start ftpsrv. Keep the console on the same network and try with your VPN off.'
+    }
+    $parsed = $null
+    if ($text -notmatch '^(10\.\d+|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.\d+\.\d+$' -or -not [System.Net.IPAddress]::TryParse($text, [ref]$parsed) -or $text -ne $parsed.ToString()) {
+        throw "$text is not an address on a home network. Nothing was installed."
+    }
+    return $text
 }
 
 function Find-Console {
@@ -67,28 +122,21 @@ function Find-Console {
     }
     Write-Host 'Looking for your PS4 or PS5 on your local network...'
     $prefix = $address.Substring(0, $address.LastIndexOf('.'))
-    $found = @(foreach ($probe in @(Connect-Network $prefix $address $FtpPort)) {
-        $reader = $null
-        try {
-            $stream = $probe.Client.GetStream()
-            $stream.ReadTimeout = 700
-            $reader = [System.IO.StreamReader]::new($stream)
-            $banner = ''
-            do {
-                $line = $reader.ReadLine()
-                $banner += "$line`n"
-            } while ($line -match '^220-')
-            $kind = if ($banner -match '(?s)^220[- ].*?(GoldHEN|PS4)') { 'PS4' }
-                    elseif ($banner -match '(?s)^220[- ].*?ftpsrv') { if (Test-Port $probe.Address $ElfPort) { 'PS5' } else { 'ftpsrv' } }
-            if ($kind) { [pscustomobject]@{ Kind = $kind; Address = $probe.Address } }
-        } catch {
-            continue
-        } finally {
-            if ($reader) { $reader.Dispose() }
-            $probe.Client.Dispose()
-        }
-    })
-    $consoles = @($found | Where-Object { $_.Kind -ne 'ftpsrv' })
+    foreach ($seconds in 3, 7) {
+        $found = @(foreach ($probe in @(Connect-Network $prefix $address $FtpPort $seconds)) {
+            try {
+                $kind = Read-Kind $probe.Client $probe.Address 5000
+                if ($kind -ne 'other') { [pscustomobject]@{ Kind = $kind; Address = $probe.Address } }
+            } catch {
+                continue
+            } finally { $probe.Client.Dispose() }
+        })
+        $consoles = @($found | Where-Object { $_.Kind -ne 'ftpsrv' })
+        if ($consoles.Count) { break }
+        $loaders = @(Connect-Network $prefix $address $ElfPort $seconds)
+        foreach ($probe in $loaders) { $probe.Client.Dispose() }
+        if ($loaders.Count -or $found.Count) { break }
+    }
     if ($consoles.Count -eq 1) { return $consoles[0] }
     if ($consoles.Count -gt 1) {
         Write-Host 'Found more than one console:'
@@ -99,15 +147,9 @@ function Find-Console {
         if ($answer -notin @(1..$consoles.Count | ForEach-Object { "$_" })) { throw 'No console chosen. Nothing was installed.' }
         return $consoles[[int]$answer - 1]
     }
-    if ($found.Count) {
-        throw "Found ftpsrv at $($found[0].Address) but no ELF loader on port $ElfPort. On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed."
-    }
-    $loaders = @(Connect-Network $prefix $address $ElfPort)
-    foreach ($probe in $loaders) { $probe.Client.Dispose() }
-    if ($loaders.Count) {
-        throw "Found an ELF loader at $($loaders[0].Address) but no FTP server. On the PS5, start ftpsrv (port $FtpPort), then retry. Nothing was installed."
-    }
-    throw 'No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader and start ftpsrv. Keep the console on the same network and try with your VPN off.'
+    if ($loaders.Count) { return Wait-Ftp $loaders[0].Address }
+    if ($found.Count) { throw (Get-NoLoaderText $found[0].Address) }
+    return Wait-Ftp (Read-Address)
 }
 
 # Success is any 2xx reply: ftpsrv up to v0.23 answers 226 where newer versions answer 200 or 250.

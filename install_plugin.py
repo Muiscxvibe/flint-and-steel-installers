@@ -25,13 +25,14 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.3.0'
+VERSION = '1.3.1'
 GOLDHEN = '/data/GoldHEN'
 PLUGIN_DIR = f'{GOLDHEN}/plugins'
 INI = f'{GOLDHEN}/plugins.ini'
 TITLE = 'CUSA00265'
 FTP_PORT = 2121
 ELF_PORT = 9021
+RETRY_PAUSES = (0, 2, 4)
 PS4_BANNER = r'PS4|GoldHEN'
 PS5_BANNER = r'ftpsrv'
 LOADER = ROOT / 'ps5-loader' / 'ps4plugins.elf'
@@ -83,31 +84,77 @@ def open_ftp(host, timeout, banner=PS4_BANNER):
         raise
 
 
-def port_open(host, port):
+def port_open(host, port, timeout=2):
     try:
-        with socket.create_connection((str(host), port), 0.7):
+        with socket.create_connection((str(host), port), timeout):
             return True
     except OSError:
         return False
 
 
-def probe(host):
-    """Return ('PS4', host), ('PS5', host), ('ftpsrv', host) for ftpsrv without an ELF loader, or None."""
+def identify(host, timeout):
+    """Return (kind, host) of the FTP server on host: PS4, PS5, 'ftpsrv' without an ELF loader, or 'other'. Raises if none answers."""
+    with ftplib.FTP(timeout=timeout) as ftp:
+        ftp.connect(str(host), FTP_PORT)
+        welcome = ftp.getwelcome()
+        if re.search(PS4_BANNER, welcome, re.I):
+            kind = 'PS4'
+        elif re.search(PS5_BANNER, welcome, re.I):
+            kind = 'PS5' if port_open(host, ELF_PORT, timeout) else 'ftpsrv'
+        else:
+            return 'other', host
+        ftp.login()
+        ftp.cwd('/data')
+    return kind, host
+
+
+def probe(host, timeout=2):
     try:
-        with ftplib.FTP(timeout=0.7) as ftp:
-            ftp.connect(str(host), FTP_PORT)
-            welcome = ftp.getwelcome()
-            if re.search(PS4_BANNER, welcome, re.I):
-                kind = 'PS4'
-            elif re.search(PS5_BANNER, welcome, re.I):
-                kind = 'PS5' if port_open(host, ELF_PORT) else 'ftpsrv'
-            else:
-                return None
-            ftp.login()
-            ftp.cwd('/data')
-        return kind, host
+        found = identify(host, timeout)
     except (OSError, EOFError, ftplib.Error):
         return None
+    return None if found[0] == 'other' else found
+
+
+def wait_for_ftp(host):
+    """A slow network (a phone hotspot) can miss the search. Ask this one address again, patiently."""
+    print(f'Waiting for the FTP server at {host}…', flush=True)
+    for pause in RETRY_PAUSES:
+        time.sleep(pause)
+        try:
+            kind, _ = identify(host, 10)
+        except (OSError, EOFError, ftplib.Error):
+            continue
+        if kind == 'other':
+            raise RuntimeError(f'The FTP server at {host} is not GoldHEN or ftpsrv. On the PS5, stop the other FTP server, '
+                               'start ftpsrv and retry. Nothing was installed.')
+        if kind == 'ftpsrv':
+            raise RuntimeError(no_loader(host))
+        return kind, host
+    raise RuntimeError(f'The console at {host} does not answer on FTP port {FTP_PORT}. PS5: start ftpsrv again, even if it '
+                       'shows as started. PS4: turn on GoldHEN FTP. Then retry. Nothing was installed.')
+
+
+def no_loader(host):
+    return (f'Found ftpsrv at {host} but no ELF loader on port {ELF_PORT}. '
+            'On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed.')
+
+
+def ask_address():
+    try:
+        text = input('No console found. Type the IP address of your console, or press Enter to stop: ').strip()
+    except EOFError:
+        text = ''
+    if not text:
+        raise RuntimeError('No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader '
+                           'and start ftpsrv. Keep the console on the same network and try with your VPN off.')
+    try:
+        host = ipaddress.IPv4Address(text)
+    except ValueError:
+        host = None
+    if host is None or not host.is_private:
+        raise RuntimeError(f'{text} is not an address on a home network. Nothing was installed.')
+    return wait_for_ftp(host)
 
 
 def choose(consoles):
@@ -127,21 +174,21 @@ def find_console():
     network = ipaddress.ip_network(f'{address}/24', strict=False)
     hosts = [host for host in network.hosts() if host != address]
     print('Looking for your PS4 or PS5 on your local network…', flush=True)
-    with ThreadPoolExecutor(max_workers=40) as executor:
-        found = [result for result in executor.map(probe, hosts) if result]
-        consoles = [(kind, host) for kind, host in found if kind != 'ftpsrv']
-        if consoles:
-            return choose(consoles)
-        if found:
-            raise RuntimeError(f'Found ftpsrv at {found[0][1]} but no ELF loader on port {ELF_PORT}. '
-                               'On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed.')
-        loaders = [host for host, is_open in zip(hosts, executor.map(lambda host: port_open(host, ELF_PORT), hosts))
-                   if is_open]
+    with ThreadPoolExecutor(max_workers=128) as executor:
+        for timeout in (2, 5):
+            found = [result for result in executor.map(lambda host: probe(host, timeout), hosts) if result]
+            consoles = [(kind, host) for kind, host in found if kind != 'ftpsrv']
+            if consoles:
+                return choose(consoles)
+            loaders = [host for host, is_open in zip(hosts, executor.map(lambda host: port_open(host, ELF_PORT, timeout), hosts))
+                       if is_open]
+            if loaders or found:
+                break
     if loaders:
-        raise RuntimeError(f'Found an ELF loader at {loaders[0]} but no FTP server. On the PS5, start ftpsrv '
-                           f'(port {FTP_PORT}), then retry. Nothing was installed.')
-    raise RuntimeError('No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader '
-                       'and start ftpsrv. Keep the console on the same network and try with your VPN off.')
+        return wait_for_ftp(loaders[0])
+    if found:
+        raise RuntimeError(no_loader(found[0][1]))
+    return ask_address()
 
 
 def verified_file(path, expected_hash):

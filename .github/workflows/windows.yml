@@ -2,7 +2,7 @@ name: Windows PowerShell 5.1
 
 on:
   push:
-    branches: [feat/ps5-installer]
+    branches: [feat/ps5-installer, fix/slow-network]
   workflow_dispatch:
 
 permissions:

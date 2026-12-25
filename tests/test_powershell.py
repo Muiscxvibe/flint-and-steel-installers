@@ -3,6 +3,7 @@
 The tests use a copy of the installer in which only the addresses are changed: GitHub, the ports, and the network to
 search (127.0.0.0/24). Everything else is the file that players run. Skipped where there is no Windows."""
 
+import contextlib
 import json
 from pathlib import Path
 import shutil
@@ -10,6 +11,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 try:
@@ -48,16 +51,17 @@ class PowerShellTests(base.GitHubTestCase):
         self.addCleanup(loader.shutdown)
         return loader
 
-    def run_installer(self, srv, loader=None, answers='y\ny\ny\n'):
+    def run_installer(self, srv, loader=None, answers='y\ny\ny\n', ftp_port=None, own='127.0.0.254'):
         elf_port = loader.server_address[1] if loader else closed_port()
         source = (base.ROOT / 'install_plugin.ps1').read_text(encoding='ascii')
-        for old, new in (('$FtpPort = 2121\n', f'$FtpPort = {srv.server_address[1]}\n'),
+        for old, new in (('$FtpPort = 2121\n', f'$FtpPort = {ftp_port or srv.server_address[1]}\n'),
                          ('$ElfPort = 9021\n', f'$ElfPort = {elf_port}\n'),
                          ('"https://raw.githubusercontent.com/$PluginRepo/main/official-builds.json"',
                           f"'{self.gh.base}/raw/official-builds.json'"),
                          ('"https://github.com/$PluginRepo/releases/download"', f"'{self.gh.base}/releases/download'"),
-                         ('$route.Client.LocalEndPoint.Address.ToString()', "'127.0.0.254'"),
-                         (r"'^(10\.|", r"'^(127\.|10\.|")):
+                         ('$route.Client.LocalEndPoint.Address.ToString()', f"'{own}'"),
+                         (r"'^(10\.|", r"'^(127\.|10\.|"),
+                         (r"'^(10\.\d+|", r"'^(127\.0|10\.\d+|")):
             self.assertEqual(source.count(old), 1, old)
             source = source.replace(old, new)
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,6 +137,50 @@ class PowerShellTests(base.GitHubTestCase):
                 self.assert_installed(srv, self.run_installer(srv, loader), base.PS5_PRX, base.PS5_SHA)
                 self.assertIn('already running', self.output)
                 self.assertEqual({path: data for path, data in srv.files.items() if path != ip.LOADER_LOG}, before)
+
+    def late_port(self, srv, delay):
+        """A port that stays closed for delay seconds and then leads to srv: a console the search misses."""
+        port = closed_port()
+
+        def pipe(source, target):
+            with contextlib.suppress(OSError):
+                while data := source.recv(65536):
+                    target.sendall(data)
+            for end in (source, target):
+                with contextlib.suppress(OSError):
+                    end.shutdown(socket.SHUT_RDWR)
+
+        def serve():
+            time.sleep(delay)
+            with socket.create_server(('127.0.0.1', port)) as server:
+                while True:
+                    client, _ = server.accept()
+                    back = socket.create_connection(srv.server_address)
+                    for pair in ((client, back), (back, client)):
+                        threading.Thread(target=pipe, args=pair, daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return port
+
+    def test_ps5_that_the_search_missed(self):
+        srv = self.console({ip.INI: INI_TEXT, ip.ACCOUNT: ACCOUNT})
+        code = self.run_installer(srv, self.loader(srv), ftp_port=self.late_port(srv, 9))
+        self.assertIn('Waiting for the FTP server at 127.0.0.1', self.output)
+        self.assert_installed(srv, code, base.PS5_PRX, base.PS5_SHA)
+
+    def test_ps5_without_an_answering_ftp_server(self):
+        srv = self.console({})
+        self.assertEqual(self.run_installer(srv, self.loader(srv), ftp_port=closed_port()), 1, self.output)
+        self.assertIn('does not answer on FTP port', self.output)
+        self.assertEqual(srv.files, {})
+
+    def test_typed_address(self):
+        srv = self.console({ip.INI: INI_TEXT, ip.ACCOUNT: ACCOUNT}, ps4=True)
+        code = self.run_installer(srv, answers='127.0.0.1\ny\n', own='127.0.9.254')   # the search looks at another network
+        self.assert_installed(srv, code, base.PRX, base.SHA)
+        for answer, text in (('\n', 'No console found. PS4'), ('8.8.8.8\n', 'not an address on a home network')):
+            self.assertEqual(self.run_installer(srv, answers=answer, ftp_port=closed_port(), own='127.0.9.254'), 1, self.output)
+            self.assertIn(text, self.output)
 
     def test_ps5_without_payload_manager(self):
         srv = self.console({}, dirs=())

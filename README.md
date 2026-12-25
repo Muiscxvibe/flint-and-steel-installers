@@ -42,7 +42,11 @@ The loader has been tested on PS5 firmware 13.40 only. It is free software (GPLv
 ## If setup stops
 
 - **No console found.** PS4: check GoldHEN is loaded and FTP is on. PS5: check the jailbreak, its ELF loader and ftpsrv. Both devices must be on the same home network. Disconnect a VPN or move off guest Wi-Fi and retry.
-- **Found ftpsrv but no ELF loader**, or **an ELF loader but no FTP server.** Start the missing one on the PS5 and retry.
+- **Found ftpsrv but no ELF loader.** Run your PS5 jailbreak again so its ELF loader is on, then retry.
+- **The console does not answer on FTP port 2121.** On the PS5, start ftpsrv again, even if it shows as started. On a PS4, turn on GoldHEN FTP. Then retry.
+- **The FTP server is not GoldHEN or ftpsrv.** Another FTP server, such as zftpd, uses the port. Stop it, start ftpsrv and retry.
+- **You are asked for the IP address.** The search did not find your console. Type its address (PS5: Settings, Network, View Connection Status) or press Enter to stop.
+- **Phone hotspot.** It works but can be slow. Keep the hotspot page open on the phone while you install.
 - **More than one console found.** Type the number of the one to install on.
 - **The console says it is a PS4, but it also has an ELF loader.** Answer `y` only if it really is a PS4. If it is a PS5, answer `n`, stop the other FTP server and start ftpsrv.
 - **Setup stops partway.** The installer puts your old settings back by itself. If it prints **Restore failed**, copy the `.bak-<suffix>` file back yourself, if there is one. Then run the installer again.
