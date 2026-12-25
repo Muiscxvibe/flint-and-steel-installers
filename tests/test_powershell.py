@@ -127,7 +127,7 @@ class PowerShellTests(base.GitHubTestCase):
                 self.assertEqual(srv.files[base.LOADER_PATH], base.LOADER)
                 self.assertEqual(self.backups(srv, ip.AUTOLOAD), [AUTOLOAD_LIST])
                 self.assertEqual(self.backups(srv, base.LOADER_PATH), [b'older loader'])
-                self.assertIn(base.LOADER, loader.received)
+                self.assertEqual(loader.received, [base.LOADER])
                 loader.running = True
                 before = {path: data for path, data in srv.files.items() if path != ip.LOADER_LOG}
                 self.assert_installed(srv, self.run_installer(srv, loader), base.PS5_PRX, base.PS5_SHA)

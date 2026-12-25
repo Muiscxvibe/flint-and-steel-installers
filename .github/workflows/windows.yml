@@ -37,7 +37,7 @@ jobs:
           if not "%result%"=="0" exit /b 1
           findstr /b /c:"Verified official build " dryrun.txt
       - name: PowerShell installer against fake consoles
-        run: python -m unittest -v tests.test_powershell
+        run: python -W ignore::ResourceWarning -m unittest -v tests.test_powershell
       - name: Python tests
         if: always()
-        run: python -m unittest -v tests.test_install_plugin
+        run: python -W ignore::ResourceWarning -m unittest -v tests.test_install_plugin

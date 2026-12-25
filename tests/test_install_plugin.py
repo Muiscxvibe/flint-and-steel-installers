@@ -419,6 +419,8 @@ class FakeElfLoader(socketserver.ThreadingTCPServer):
 class ElfHandler(socketserver.BaseRequestHandler):
     def handle(self):
         data = b''.join(iter(lambda: self.request.recv(65536), b''))
+        if not data:
+            return  # only a check that the port is open
         server = self.server
         server.received.append(data)
         line = b'another ps4plugins daemon holds port 9023, exiting' if server.running \
