@@ -25,11 +25,13 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.3.1'
+VERSION = '1.4.0'
 GOLDHEN = '/data/GoldHEN'
 PLUGIN_DIR = f'{GOLDHEN}/plugins'
 INI = f'{GOLDHEN}/plugins.ini'
 TITLE = 'CUSA00265'
+FTPSRV_URL = 'https://github.com/ps5-payload-dev/ftpsrv/releases/download/v0.23/ftpsrv-ps5.elf'
+FTPSRV_SHA = '93a20d6279e41af4a3d7c5d19edfa7954711a30e6dee921f7a33f3e447ef2ab9'
 FTP_PORT = 2121
 ELF_PORT = 9021
 RETRY_PAUSES = (0, 2, 4)
@@ -116,23 +118,45 @@ def probe(host, timeout=2):
     return None if found[0] == 'other' else found
 
 
-def wait_for_ftp(host):
+def wait_for_ftp(host, detected=False, started=False, final=False):
     """A slow network (a phone hotspot) can miss the search. Ask this one address again, patiently."""
     print(f'Waiting for the FTP server at {host}…', flush=True)
+    refused = True
     for pause in RETRY_PAUSES:
         time.sleep(pause)
         try:
             kind, _ = identify(host, 10)
-        except (OSError, EOFError, ftplib.Error):
+        except (OSError, EOFError, ftplib.Error) as exc:
+            refused = refused and isinstance(exc, ConnectionRefusedError)
+            reason = type(exc).__name__
             continue
+        if started and kind != 'PS5':
+            raise RuntimeError('Could not verify PS5 ftpsrv after startup. Check the console.')
         if kind == 'other':
             raise RuntimeError(f'The FTP server at {host} is not GoldHEN or ftpsrv. On the PS5, stop the other FTP server, '
                                'start ftpsrv and retry. Nothing was installed.')
         if kind == 'ftpsrv':
             raise RuntimeError(no_loader(host))
         return kind, host
-    raise RuntimeError(f'The console at {host} does not answer on FTP port {FTP_PORT}. PS5: start ftpsrv again, even if it '
-                       'shows as started. PS4: turn on GoldHEN FTP. Then retry. Nothing was installed.')
+    print(f'{host} does not answer on FTP port {FTP_PORT} ({reason}).')
+    if not started and refused and port_open(host, ELF_PORT):
+        print('Check Settings > Network > Connection Status > View Connection Status on your PS5.')
+        if input(f'Is {host} your PS5? Start ftpsrv for this session? [y/N] ').strip().lower() in ('y', 'yes'):
+            try:
+                data = fetch(FTPSRV_URL, 1024 * 1024)
+            except NotFound:
+                raise RuntimeError('Could not download PS5 ftpsrv. Start it manually and retry.') from None
+            if hashlib.sha256(data).hexdigest() != FTPSRV_SHA:
+                raise RuntimeError('PS5 ftpsrv checksum failed. Nothing sent.')
+            if not port_open(host, FTP_PORT):
+                print('Starting PS5 ftpsrv...')
+                with socket.create_connection((str(host), ELF_PORT), 10) as client:
+                    client.sendall(data)
+            return wait_for_ftp(host, started=True)
+    if (detected or started) and not final:
+        print('PS4: enable GoldHEN FTP. PS5: check ftpsrv. On a hotspot, try home Wi-Fi.')
+        return ask_address(host, started)
+    raise RuntimeError('Check ftpsrv on the PS5 or GoldHEN FTP on PS4. Check that both devices can communicate on the same network.')
 
 
 def no_loader(host):
@@ -140,9 +164,12 @@ def no_loader(host):
             'On the PS5, run your jailbreak so the ELF loader is on, then retry. Nothing was installed.')
 
 
-def ask_address():
+def ask_address(previous=None, started=False):
     try:
-        text = input('No console found. Type the IP address of your console, or press Enter to stop: ').strip()
+        hint = f'Type R to retry {previous}, ' if previous else 'No console found. '
+        text = input(hint + 'type the console IP, or press Enter to stop: ').strip()
+        if previous and text.lower() == 'r':
+            return wait_for_ftp(previous, started=started, final=True)
     except EOFError:
         text = ''
     if not text:
@@ -152,9 +179,9 @@ def ask_address():
         host = ipaddress.IPv4Address(text)
     except ValueError:
         host = None
-    if host is None or not host.is_private:
+    if host is None or not any(host in ipaddress.ip_network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
         raise RuntimeError(f'{text} is not an address on a home network. Nothing was installed.')
-    return wait_for_ftp(host)
+    return wait_for_ftp(host, started=started and host == previous, final=True)
 
 
 def choose(consoles):
@@ -185,7 +212,8 @@ def find_console():
             if loaders or found:
                 break
     if loaders:
-        return wait_for_ftp(loaders[0])
+        _, host = choose([('Possible PS5', h) for h in loaders])
+        return wait_for_ftp(host, detected=True)
     if found:
         raise RuntimeError(no_loader(found[0][1]))
     return ask_address()
@@ -575,7 +603,15 @@ def main():
     confirm(f'Close Minecraft on the {console}. Is it closed?', 'Close Minecraft and run the installer again.')
 
     def connect():
-        ftp = open_ftp(host, 35, PS5_BANNER if console == 'PS5' else PS4_BANNER)
+        for pause in RETRY_PAUSES:
+            time.sleep(pause)
+            try:
+                ftp = open_ftp(host, 35, PS5_BANNER if console == 'PS5' else PS4_BANNER)
+                break
+            except (OSError, EOFError, ftplib.error_temp):
+                if pause == RETRY_PAUSES[-1]:
+                    raise
+                print(f'Reconnecting to {console} at {host}...')
         try:
             if console == 'PS5':
                 raw_mode(ftp)

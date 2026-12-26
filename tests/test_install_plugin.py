@@ -424,6 +424,8 @@ class ElfHandler(socketserver.BaseRequestHandler):
             return  # only a check that the port is open
         server = self.server
         server.received.append(data)
+        if data == b"test ftp":
+            return
         line = b'another ps4plugins daemon holds port 9023, exiting' if server.running \
             else b'ps4plugins daemon starting (pid 9)'
         server.ftp.dirs.add('/data/ps5-plugin-port')
@@ -753,7 +755,7 @@ class DetectionTests(unittest.TestCase):
             return later, host
         with mock.patch.object(ip, 'local_ip', return_value=ip.ipaddress.IPv4Address('10.0.0.2')), \
                 mock.patch.object(ip, 'probe', side_effect=lambda host, timeout: consoles.get(str(host))), \
-                mock.patch.object(ip, 'port_open', side_effect=lambda host, port, timeout: str(host) in loaders), \
+                mock.patch.object(ip, 'port_open', side_effect=lambda host, port, timeout=2: str(host) in loaders), \
                 mock.patch.object(ip, 'identify', side_effect=identify), mock.patch.object(ip, 'RETRY_PAUSES', (0, 0)), \
                 mock.patch.object(builtins, 'input', return_value=answer), redirect_stdout(io.StringIO()):
             return ip.find_console()
@@ -768,8 +770,8 @@ class DetectionTests(unittest.TestCase):
     def test_reasons_when_nothing_usable(self):
         with self.assertRaisesRegex(RuntimeError, 'no ELF loader on port 9021'):
             self.find({'10.0.0.9': ('ftpsrv', '10.0.0.9')})
-        with self.assertRaisesRegex(RuntimeError, 'does not answer on FTP port'):
-            self.find({}, loaders=('10.0.0.9',))
+        with self.assertRaisesRegex(RuntimeError, 'No console found'):
+            self.find({}, loaders=('10.0.0.9',), answer='')
         with self.assertRaisesRegex(RuntimeError, 'is not GoldHEN or ftpsrv'):
             self.find({}, loaders=('10.0.0.9',), later='other')
         with self.assertRaisesRegex(RuntimeError, 'No console found'):
@@ -782,6 +784,32 @@ class DetectionTests(unittest.TestCase):
         for answer in ('1', 'ps5', '8.8.8.8', '10.0.0.999'):
             with self.assertRaisesRegex(RuntimeError, 'not an address on a home network'):
                 self.find({}, answer=answer, later='PS5')
+
+    def test_wrong_loader_address_can_be_corrected(self):
+        with mock.patch.object(ip, 'identify', side_effect=[ConnectionRefusedError(), ('PS5', '10.0.0.10')]), \
+                mock.patch.object(ip, 'RETRY_PAUSES', (0,)), mock.patch.object(ip, 'port_open', return_value=True), \
+                mock.patch('builtins.input', side_effect=['n', '10.0.0.10']):
+            kind, host = ip.wait_for_ftp('10.0.0.9', detected=True)
+            self.assertEqual((kind, str(host)), ('PS5', '10.0.0.10'))
+
+    def test_ftp_startup(self):
+        host = '172.20.10.6'
+        with mock.patch.object(ip, 'identify', side_effect=[ConnectionRefusedError(), ('PS5', host)]), \
+                mock.patch.object(ip, 'RETRY_PAUSES', (0,)), mock.patch.object(ip, 'port_open', side_effect=[True, False]), \
+                mock.patch('builtins.input', return_value='y'), mock.patch.object(ip, 'fetch', return_value=b'test'), \
+                mock.patch.object(ip, 'FTPSRV_SHA', hashlib.sha256(b'test').hexdigest()), mock.patch('socket.create_connection') as conn:
+            self.assertEqual(ip.wait_for_ftp(host), ('PS5', host))
+            conn.return_value.__enter__.return_value.sendall.assert_called_once_with(b'test')
+
+    def test_bad_ftp_download_and_timeout_never_send(self):
+        for error in (ConnectionRefusedError(), TimeoutError()):
+            with mock.patch.object(ip, 'identify', side_effect=error), mock.patch.object(ip, 'RETRY_PAUSES', (0,)), \
+                    mock.patch.object(ip, 'port_open', return_value=True), mock.patch('builtins.input', return_value='y'), \
+                    mock.patch.object(ip, 'fetch', return_value=b'wrong') as fetch, mock.patch('socket.create_connection') as conn:
+                with self.assertRaises(RuntimeError):
+                    ip.wait_for_ftp('172.20.10.6')
+                conn.assert_not_called()
+                self.assertEqual(fetch.called, isinstance(error, ConnectionRefusedError))
 
     def test_a_slow_greeting_is_waited_for(self):
         server = FakeBanner(FTPSRV, delay=1.2)

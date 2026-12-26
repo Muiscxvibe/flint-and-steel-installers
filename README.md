@@ -1,6 +1,6 @@
 # Flint and Steel · PS4 and PS5 plugin installer
 
-Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 1.95 (`CUSA00265`)** on a jailbroken PS4, or on a jailbroken PS5 that runs that PS4 version. The installer always downloads the **current official plugin build** for your console from GitHub, checks its SHA-256, finds the console on your local network and sets up the official LCE Server automatically. Version 1.3.0.
+Install the Flint and Steel online plugin for **Minecraft PlayStation 4 Edition 1.95 (`CUSA00265`)** on a jailbroken PS4, or on a jailbroken PS5 that runs that PS4 version. The installer always downloads the **current official plugin build** for your console from GitHub, checks its SHA-256, finds the console on your local network and sets up the official LCE Server automatically. Version 1.4.0.
 
 [Download the complete ZIP](https://github.com/Muiscxvibe/flint-and-steel-installers/releases/latest/download/Flint-and-Steel-Online-Installer.zip) · [Release notes and SHA-256](https://github.com/Muiscxvibe/flint-and-steel-installers/releases/latest)
 
@@ -26,7 +26,8 @@ The PS5 needs its own official plugin build. Until one is published the installe
 Turn these on first:
 
 - Your PS5 jailbreak, with its **ELF loader** (port 9021).
-- **ftpsrv** ([ps5-payload-dev/ftpsrv](https://github.com/ps5-payload-dev/ftpsrv), port 2121). Other FTP servers are not supported.
+- If FTP is off and the PS5 refuses the connection, check the address shown against Settings > Network > Connection Status > View Connection Status. Answer **y** only for your own PS5 on a trusted network. The installer downloads [ftpsrv v0.23](https://github.com/ps5-payload-dev/ftpsrv/releases/tag/v0.23), checks its SHA-256 and starts it for this session. FTP can remain accessible to other devices on your network until you stop it or restart. It is never added to autoload.
+- If the connection times out, start ftpsrv manually and check that both devices can communicate. You can enter the correct IP after a failed automatic search.
 - **Payload Manager** with **Autoload** turned on (recommended). The installer adds the plugin loader to its autoload list and keeps your other entries.
 
 Then:

@@ -2,7 +2,9 @@
 param([switch]$DryRun, [string]$File)
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.3.1'
+$Version = '1.4.0'
+$FtpSrvUrl = 'https://github.com/ps5-payload-dev/ftpsrv/releases/download/v0.23/ftpsrv-ps5.elf'
+$FtpSrvHash = '93a20d6279e41af4a3d7c5d19edfa7954711a30e6dee921f7a33f3e447ef2ab9'
 $FtpPort = 2121
 $ElfPort = 9021
 $LoaderHash = 'ae1f0a6c10e18abe655034c0dd3c5467ae9b522a0c28ff5ca4d3555acc3fdd7a'
@@ -79,28 +81,60 @@ function Get-NoLoaderText($address) {
 }
 
 # A slow network (a phone hotspot) can miss the search. Asks this one address again, patiently.
-function Wait-Ftp($address) {
+function Wait-Ftp($address, [switch]$Detected, [switch]$Started, [switch]$Final) {
+    $refused = $true
     Write-Host "Waiting for the FTP server at $address..."
     foreach ($pause in 0, 2, 4) {
         Start-Sleep -Seconds $pause
         $client = [System.Net.Sockets.TcpClient]::new()
         try {
-            if (-not $client.ConnectAsync($address, $FtpPort).Wait(10000)) { continue }
+            if (-not $client.ConnectAsync($address, $FtpPort).Wait(10000)) { $refused = $false; $reason = "Timeout"; continue }
+            $refused = $false
             $kind = Read-Kind $client $address 10000
         } catch {
+            $failure = $_.Exception.GetBaseException()
+            $reason = $failure.Message
+            if ($failure.SocketErrorCode -ne 'ConnectionRefused') { $refused = $false }
             continue
         } finally { $client.Dispose() }
+        if ($Started -and $kind -ne 'PS5') { throw 'Could not verify PS5 ftpsrv after startup. Check the console.' }
         if ($kind -eq 'other') {
             throw "The FTP server at $address is not GoldHEN or ftpsrv. On the PS5, stop the other FTP server, start ftpsrv and retry. Nothing was installed."
         }
         if ($kind -eq 'ftpsrv') { throw (Get-NoLoaderText $address) }
         return [pscustomobject]@{ Kind = $kind; Address = $address }
     }
-    throw "The console at $address does not answer on FTP port $FtpPort. PS5: start ftpsrv again, even if it shows as started. PS4: turn on GoldHEN FTP. Then retry. Nothing was installed."
+    Write-Host "$address does not answer on FTP port $FtpPort ($reason)."
+    if (-not $Started -and $refused -and (Test-Port $address $ElfPort)) {
+        Write-Host 'Check Settings > Network > Connection Status > View Connection Status on your PS5.'
+        if ("$(Read-Host "Is $address your PS5? Start ftpsrv for this session? [y/N]")".Trim() -in @('y','yes')) {
+            $bytes = Get-Web $FtpSrvUrl 1MB
+            if (-not $bytes -or (Get-Sha256 $bytes) -ne $FtpSrvHash) { throw 'PS5 ftpsrv download or checksum failed. Nothing sent.' }
+            if (-not (Test-Port $address $FtpPort)) {
+                Write-Host 'Starting PS5 ftpsrv...'
+                $client = [System.Net.Sockets.TcpClient]::new()
+                try {
+                    if (-not $client.ConnectAsync($address, $ElfPort).Wait(10000)) { throw 'PS5 loader timed out.' }
+                    $client.SendTimeout = 10000
+                    $client.GetStream().Write($bytes, 0, $bytes.Length)
+                } finally { $client.Dispose() }
+            }
+            return Wait-Ftp $address -Started
+        }
+    }
+    if (($Detected -or $Started) -and -not $Final) {
+        Write-Host 'PS4: enable GoldHEN FTP. PS5: check ftpsrv. On a hotspot, try home Wi-Fi.'
+        $target = Read-Address $address
+        $alreadySent = $Started -and $target -eq $address
+        return Wait-Ftp $target -Started:$alreadySent -Final
+    }
+    throw 'Check ftpsrv on PS5 or GoldHEN FTP on PS4. Check that both devices can communicate on the same network.'
 }
 
-function Read-Address {
-    $text = "$(Read-Host 'No console found. Type the IP address of your console, or press Enter to stop')".Trim()
+function Read-Address($previous) {
+    $hint = if ($previous) { "Type R to retry $previous, " } else { 'No console found. ' }
+    $text = "$(Read-Host ($hint + 'type the console IP, or press Enter to stop'))".Trim()
+    if ($previous -and $text -eq 'r') { return $previous }
     if (-not $text) {
         throw 'No console found. PS4: turn on GoldHEN FTP. PS5: run your jailbreak with its ELF loader and start ftpsrv. Keep the console on the same network and try with your VPN off.'
     }
@@ -147,7 +181,13 @@ function Find-Console {
         if ($answer -notin @(1..$consoles.Count | ForEach-Object { "$_" })) { throw 'No console chosen. Nothing was installed.' }
         return $consoles[[int]$answer - 1]
     }
-    if ($loaders.Count) { return Wait-Ftp $loaders[0].Address }
+    if ($loaders.Count) {
+        if ($loaders.Count -gt 1) {
+            Write-Host "Possible consoles: $($loaders.Address -join ', ')"
+            return Wait-Ftp (Read-Address)
+        }
+        return Wait-Ftp $loaders[0].Address -Detected
+    }
     if ($found.Count) { throw (Get-NoLoaderText $found[0].Address) }
     return Wait-Ftp (Read-Address)
 }
@@ -176,6 +216,18 @@ function Assert-Ftp($command, $firstDigit = '2') {
 }
 
 function Open-Ps5Ftp {
+    foreach ($pause in 0, 2, 4) {
+        Start-Sleep -Seconds $pause
+        try { Connect-Ps5Ftp; return }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($pause -eq 4 -or ($cause -isnot [System.Net.Sockets.SocketException] -and $cause -isnot [System.IO.IOException])) { throw }
+            Write-Host "Reconnecting to PS5 at $script:ConsoleAddress..."
+        }
+    }
+}
+
+function Connect-Ps5Ftp {
     if ($script:Ps5) { $script:Ps5.Client.Dispose() }
     $client = [System.Net.Sockets.TcpClient]::new($script:ConsoleAddress, $FtpPort)
     $stream = $client.GetStream()

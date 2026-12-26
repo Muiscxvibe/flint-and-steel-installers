@@ -4,6 +4,7 @@ The tests use a copy of the installer in which only the addresses are changed: G
 search (127.0.0.0/24). Everything else is the file that players run. Skipped where there is no Windows."""
 
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -54,7 +55,9 @@ class PowerShellTests(base.GitHubTestCase):
     def run_installer(self, srv, loader=None, answers='y\ny\ny\n', ftp_port=None, own='127.0.0.254'):
         elf_port = loader.server_address[1] if loader else closed_port()
         source = (base.ROOT / 'install_plugin.ps1').read_text(encoding='ascii')
-        for old, new in (('$FtpPort = 2121\n', f'$FtpPort = {ftp_port or srv.server_address[1]}\n'),
+        for old, new in ((ip.FTPSRV_URL, self.gh.base + '/releases/download/test/ftp'),
+                         (ip.FTPSRV_SHA, hashlib.sha256(b'test ftp').hexdigest()),
+                         ('$FtpPort = 2121\n', f'$FtpPort = {ftp_port or srv.server_address[1]}\n'),
                          ('$ElfPort = 9021\n', f'$ElfPort = {elf_port}\n'),
                          ('"https://raw.githubusercontent.com/$PluginRepo/main/official-builds.json"',
                           f"'{self.gh.base}/raw/official-builds.json'"),
@@ -151,7 +154,10 @@ class PowerShellTests(base.GitHubTestCase):
                     end.shutdown(socket.SHUT_RDWR)
 
         def serve():
-            time.sleep(delay)
+            if callable(delay):
+                delay()
+            else:
+                time.sleep(delay)
             with socket.create_server(('127.0.0.1', port)) as server:
                 while True:
                     client, _ = server.accept()
@@ -168,9 +174,25 @@ class PowerShellTests(base.GitHubTestCase):
         self.assertIn('Waiting for the FTP server at 127.0.0.1', self.output)
         self.assert_installed(srv, code, base.PS5_PRX, base.PS5_SHA)
 
+    def test_ps5_starts_missing_ftp(self):
+        srv = self.console({ip.INI: INI_TEXT, ip.ACCOUNT: ACCOUNT})
+        loader = self.loader(srv)
+        self.gh.assets['test', 'ftp'] = b'test ftp'
+
+        def wait_for_start():
+            for _ in range(900):
+                if loader.received == [b'test ftp']:
+                    return
+                time.sleep(0.1)
+            raise TimeoutError()
+
+        code = self.run_installer(srv, loader, ftp_port=self.late_port(srv, wait_for_start))
+        self.assert_installed(srv, code, base.PS5_PRX, base.PS5_SHA)
+        self.assertEqual(loader.received, [b'test ftp', base.LOADER])
+
     def test_ps5_without_an_answering_ftp_server(self):
         srv = self.console({})
-        self.assertEqual(self.run_installer(srv, self.loader(srv), ftp_port=closed_port()), 1, self.output)
+        self.assertEqual(self.run_installer(srv, self.loader(srv), answers='\n', ftp_port=closed_port()), 1, self.output)
         self.assertIn('does not answer on FTP port', self.output)
         self.assertEqual(srv.files, {})
 
